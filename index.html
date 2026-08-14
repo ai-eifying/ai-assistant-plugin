@@ -924,19 +924,54 @@
     }
 
     // ==================== OPENAI API ====================
-    async function callOpenAI(msgs) {
+    function callOpenAI(msgs) {
       var baseUrl = (config.baseUrl||'https://api.openai.com/v1').replace(/\/+$/,'');
       var sys = BASE_SYSTEM_PROMPT;
       var full = [{role:'system',content:sys}].concat(msgs);
-      var resp = await fetch(baseUrl+'/chat/completions',{
-        method:'POST',
-        headers:{'Content-Type':'application/json','Authorization':'Bearer '+config.apiKey},
-        body:JSON.stringify({model:config.model||'gpt-4o',messages:full,tools:tools,tool_choice:'auto',max_tokens:config.maxTokens||4096,temperature:config.temperature!==undefined?config.temperature:0.7})
+      // Send the request to the host via the plugin message channel; the host
+      // performs the actual HTTP call (CORS-free) and replies with the result.
+      var messageId = 'llm_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+      return new Promise(function(resolve, reject) {
+        var timer = setTimeout(function() {
+          window.removeEventListener('message', listener);
+          reject(new Error('LLM request timed out'));
+        }, 130000);
+        function listener(event) {
+          if (event.source !== window.parent) return;
+          var d = event.data;
+          if (!d || d.messageId !== messageId) return;
+          if (d.type === 'PLUGIN_MESSAGE_RESPONSE') {
+            clearTimeout(timer);
+            window.removeEventListener('message', listener);
+            var res = d.result;
+            if (res && res.__error) reject(new Error(res.__error));
+            else if (res && res.error) reject(new Error(res.error.message || JSON.stringify(res.error)));
+            else resolve(res);
+          } else if (d.type === 'PLUGIN_MESSAGE_ERROR') {
+            clearTimeout(timer);
+            window.removeEventListener('message', listener);
+            reject(new Error(d.error || 'LLM request failed'));
+          }
+        }
+        window.addEventListener('message', listener);
+        window.parent.postMessage({
+          type: 'PLUGIN_MESSAGE',
+          messageId: messageId,
+          message: {
+            type: 'llm',
+            payload: {
+              model: config.model||'gpt-4o',
+              messages: full,
+              tools: tools,
+              tool_choice: 'auto',
+              max_tokens: config.maxTokens||4096,
+              temperature: config.temperature!==undefined?config.temperature:0.7,
+              baseUrl: config.baseUrl,
+              apiKey: config.apiKey
+            }
+          }
+        }, '*');
       });
-      if(!resp.ok){var t=await resp.text(); throw new Error('API '+resp.status+': '+t.slice(0,300));}
-      var data=await resp.json();
-      if(data.error) throw new Error(data.error.message||JSON.stringify(data.error));
-      return data;
     }
 
     // ==================== CHAT ====================
