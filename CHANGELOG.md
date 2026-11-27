@@ -1,0 +1,35 @@
+# Changelog
+
+## 1.8.0 — optimization pass
+
+### Fixed
+
+- `stop_task` no longer toggles the timer blindly — with no timer running the old code *started* one. It now resolves the real timer state (and refuses to guess when the host cannot report it).
+- `start_task` is idempotent for the already-running task, checks that the task exists and is not completed, and stops a previous timer explicitly.
+- `createConversation()` could produce duplicate ids for two conversations created in the same millisecond.
+- Message pruning (`slice(-50)`) could cut an `assistant(tool_calls)` message away from its `tool` replies, which makes OpenAI-compatible endpoints reject the whole request. Pruning now always starts on a user turn.
+- `get_tasks` accepted `include_archived` but ignored it; archived tasks are now merged in.
+- `reorder_tasks` wrote a non-existent `_order` field; it now updates `project.taskIds` / `task.subTaskIds`.
+- Stored messages kept the whole app-context snapshot inside every user turn, so history grew and every follow-up re-sent stale context.
+- Markdown: `*`/`+` bullets rendered as literal asterisks, code fences with `~~~` or a missing closing fence were not rendered, `snake_case` identifiers could be italicised.
+- Messages could stay invisible (opacity 0) when the host throttles or pauses CSS animations; the entry animation now only moves the bubble.
+- `showSnack()` built HTML from a string; it now sets text content.
+
+### Added
+
+- Streaming responses (SSE) with a live preview, including incremental `tool_calls` assembly, with automatic fallback to non-streamed requests.
+- Stop button — aborts the in-flight request (`AbortController`) instead of disabling the send button.
+- Retry with backoff on 429/5xx, honouring `Retry-After`.
+- `max_completion_tokens` / temperature compatibility retry for models that reject the classic parameters.
+- "Test" button in settings to check endpoint + key before chatting.
+- "Stream responses" toggle.
+- Per-tool progress text in the thinking indicator (`Running get_tasks...`).
+- Fresh system prompt (date/time) per request instead of once at load.
+- Short read cache for `PluginAPI` reads, invalidated on any write.
+- Offline unit tests (`tests/unit.test.js`, 46 assertions) and a local e2e harness (`tests/e2e/server.py` + `mock-plugin.js`).
+
+### Changed
+
+- History trimming now has a 48k character budget, and the app-context snapshot is attached only at request time (never persisted).
+- Tool-call loop limit raised from 5 to 10 rounds, with an explicit message when the limit is hit.
+- Conversation saves are debounced to avoid rewriting the whole synced blob on every token and on every rename.

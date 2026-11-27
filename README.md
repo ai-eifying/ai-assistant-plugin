@@ -10,9 +10,13 @@ An OpenAI-powered AI assistant plugin that lets you manage tasks, projects, and 
 - ⏱️ Start/stop timers, set current task, plan for today
 - 🏷️ Add/remove individual tags without replacing others
 - 📊 Worklog reports: time per day/project/tag, estimate accuracy
-- 🔄 Agentic tool calling — AI auto-executes operations (up to 5 rounds)
+- 🔄 Agentic tool calling — AI auto-executes operations (up to 10 rounds)
 - 📝 Markdown rendering for AI responses (headers, tables, code blocks, lists)
-- ⚙️ Configurable: API key, base URL, model, temperature
+- ⚡ Streaming responses with a live preview (falls back to plain requests when the endpoint does not support it)
+- 🛑 Stop button — cancel a running request at any time
+- 🔁 Automatic retry on 429/5xx with `Retry-After` support, plus `max_completion_tokens` compatibility for newer models
+- 💬 Multiple conversations with a dropdown selector
+- ⚙️ Configurable: API key, base URL, model, max tokens, temperature, streaming
 
 ## Installation
 
@@ -31,7 +35,10 @@ Click the ⚙️ button in the top-right corner of the plugin panel:
 | Base URL | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | Model | `gpt-4o` | Model name |
 | Max Tokens | `4096` | Max response tokens |
-| Temperature | `0.7` | Response creativity (0-2) |
+| Temperature | `0.7` | Response creativity (0-2), omitted when left empty |
+| Stream responses | on | Turn off if the endpoint rejects streamed tool calls |
+
+The **Test** button sends a one-token request and reports whether the endpoint and key work.
 
 Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, etc.)
 
@@ -44,8 +51,8 @@ Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, et
 | **Tags** | `add_tag_to_task`, `remove_tag_from_task` | Add/remove single tags without replacing others |
 | **Subtasks** | `create_task_with_subtasks` | Create parent + subtasks in one call |
 | **Planning** | `plan_tasks_for_today` | Add/remove tasks from Today view |
-| **Timer** | `get_current_task`, `start_task`, `stop_task` | Time tracking control |
-| **Reorder** | `reorder_tasks`, `move_task_to_project` | Reorder tasks, move between projects |
+| **Timer** | `get_current_task`, `start_task`, `stop_task` | Time tracking control (never starts a timer by accident) |
+| **Reorder** | `reorder_tasks`, `move_task_to_project` | Reorder via `project.taskIds` / `task.subTaskIds`, move between projects |
 | **Worklog** | `get_worklog` | Time reports by day/project/tag with estimate accuracy |
 | **Projects** | `get_projects`, `create_project`, `update_project` | Project management |
 | **Tags** | `get_tags`, `create_tag`, `update_tag` | Tag management |
@@ -58,6 +65,8 @@ Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, et
 |--------|-------------|
 | `project_id` | Filter by project |
 | `tag_id` | Filter by tag |
+| `include_done` | Include completed tasks |
+| `include_archived` | Also merge archived tasks into the result |
 | `search_query` | Case-insensitive title/notes search |
 | `parents_only` | Exclude subtasks |
 | `overdue` | Due date before today |
@@ -65,14 +74,34 @@ Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, et
 | `planned_for_today` | Planned for today |
 | `recurring_only` | Only recurring tasks |
 
+## How requests are built (v1.8.0+)
+
+- The app context snapshot (current tasks, projects, tags) is attached **only to the newest user turn at request time** and is never persisted, so stored history stays small and each follow-up costs fewer tokens.
+- History is trimmed to a character budget (48k) before each request and always starts on a user turn, so an `assistant(tool_calls)` message is never split from its `tool` replies.
+- Read-only `PluginAPI` calls are cached for 2s and invalidated by any write, which removes the repeated `getTasks()` round-trips inside a tool loop.
+- Non-`user` API parameters (temperature) are omitted unless configured; `max_tokens` is retried once as `max_completion_tokens` if the model rejects it.
+
 ## Development
 
 ```
 ├── manifest.json        # Plugin metadata
 ├── plugin.js            # Background: register buttons/shortcuts
-├── index.html           # Chat UI + OpenAI integration (all inline)
-└── icon.svg             # Plugin icon
+├── index.html           # Chat UI + AI integration (all inline)
+├── icon.svg             # Plugin icon
+└── tests/               # Offline unit tests + local e2e harness
 ```
+
+### Tests
+
+```bash
+node tests/unit.test.js          # 46 assertions, no dependencies
+python3 tests/e2e/server.py 8765 # mock PluginAPI + mock OpenAI endpoint
+curl -s http://127.0.0.1:8765/index.html | head -3
+```
+
+The e2e harness serves the real `index.html` with a mocked `PluginAPI` and a mock
+`/v1/chat/completions` endpoint (one tool-call round, then a markdown answer), so the
+chat loop, tool execution, markdown renderer and persistence can be checked in a browser.
 
 ### Build / Package
 

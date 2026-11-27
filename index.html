@@ -50,7 +50,10 @@
     }
     .quick-action:hover { background: var(--chat-primary); color: #fff; border-color: var(--chat-primary); }
     .message { margin-bottom: 12px; display: flex; flex-direction: column; animation: fadeIn 0.2s ease; }
-    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    /* Animate position only: if the host throttles or pauses animations the
+       message must still be visible. */
+    @keyframes fadeIn { from { transform: translateY(4px); } to { transform: none; } }
+    @media (prefers-reduced-motion: reduce) { .message { animation: none; } }
     .message.user { align-items: flex-end; }
     .message.assistant { align-items: flex-start; }
     .msg-bubble {
@@ -141,6 +144,13 @@
     }
     .send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
     .send-btn svg { width: 18px; height: 18px; }
+    .send-btn.stop { background: var(--chat-warn); }
+    .send-btn.stop svg { display: none; }
+    .send-btn.stop::after { content: '■'; font-size: 12px; line-height: 1; }
+    .msg-bubble.stream-preview { white-space: pre-wrap; color: var(--chat-text-muted); font-style: italic; }
+    .btn-test { background: var(--chat-bg); color: var(--chat-primary); border: 1px solid var(--chat-primary) !important; }
+    .settings-inline { display: flex !important; align-items: center; gap: 6px; font-size: 12px; color: var(--chat-text); }
+    .settings-inline input { width: auto !important; padding: 0 !important; }
     .error-banner {
       padding: 8px 12px; background: rgba(255,87,34,0.15);
       border: 1px solid rgba(255,87,34,0.3); color: var(--chat-warn);
@@ -299,7 +309,16 @@
         <label>Temperature</label>
         <input type="number" id="cfg-temperature" placeholder="0.7" min="0" max="2" step="0.1" />
       </div>
+      <div class="settings-field">
+        <label class="settings-inline">
+          <input type="checkbox" id="cfg-stream" />
+          <span>Stream responses</span>
+        </label>
+        <div class="model-info">Turn off if the endpoint rejects streamed tool calls</div>
+      </div>
+      <div id="test-status" class="model-info"></div>
       <div class="settings-actions">
+        <button class="btn-test" id="settings-test">Test</button>
         <button class="btn-cancel" id="settings-cancel">Cancel</button>
         <button class="btn-save" id="settings-save">Save</button>
       </div>
@@ -318,6 +337,12 @@
     var messages = [];          // live reference to active conversation's messages
     var isProcessing = false;
     var currentTaskId = null;
+    var currentTaskKnown = false;   // true once the host reported an explicit timer state
+    var activeRequest = null;       // AbortController of the in-flight request
+    var saveTimer = null;           // debounced conversation save
+    var readCache = { tasks: { v: null, at: 0 }, projects: { v: null, at: 0 }, tags: { v: null, at: 0 } };
+    var READ_CACHE_MS = 2000;       // short read cache to avoid repeated PluginAPI round-trips
+    var MAX_CONTEXT_CHARS = 48000;  // character budget for the history sent to the model
 
     // ==================== CONFIG PERSISTENCE ====================
     async function loadConfig() {
@@ -375,7 +400,7 @@
       // Sync messages back to active conversation
       var active = getActiveConv();
       if (active) {
-        active.messages = messages.slice(-MAX_MESSAGES);
+        active.messages = pruneMessages(messages, MAX_MESSAGES);
         active.updatedAt = Date.now();
       }
       try {
@@ -385,6 +410,101 @@
         data[CONVERSATIONS_KEY] = conversations;
         await PluginAPI.persistDataSynced(JSON.stringify(data));
       } catch (e) { console.warn('[AI] saveConversations error:', e); }
+    }
+
+    function scheduleSaveConversations(delay) {
+      if (saveTimer) return;
+      saveTimer = setTimeout(function () { saveTimer = null; saveConversations(); }, delay || 400);
+    }
+
+    function stripAppContext(text) {
+      if (typeof text !== 'string') return text;
+      var i = text.indexOf('\n\n---\n[App Context]');
+      return i === -1 ? text : text.slice(0, i);
+    }
+
+    // Keep the tail of the history, but never start in the middle of an
+    // assistant(tool_calls) + tool replies group.
+    function pruneMessages(list, maxCount) {
+      if (!list || list.length <= maxCount) return (list || []).slice();
+      var start = list.length - maxCount;
+      while (start < list.length && list[start].role !== 'user') start++;
+      return start >= list.length ? list.slice(-1) : list.slice(start);
+    }
+
+    function trimHistory(list, budget) {
+      var total = 0, start = 0;
+      for (var i = list.length - 1; i >= 0; i--) {
+        var m = list[i];
+        total += (m.content ? String(m.content).length : 0) + 60;
+        if (total > budget) { start = i + 1; break; }
+      }
+      var out = list.slice(start);
+      while (out.length && out[0].role !== 'user') out.shift();
+      if (!out.length && list.length) {
+        // Budget too small for the tail: fall back to the last user turn.
+        for (var j = list.length - 1; j >= 0; j--) {
+          if (list[j].role === 'user') { out = list.slice(j); break; }
+        }
+        if (!out.length) out = list.slice(-1);
+      }
+      return out;
+    }
+
+    function withStrippedContent(m) {
+      if (!m || typeof m.content !== 'string') return m;
+      var stripped = stripAppContext(m.content);
+      if (stripped === m.content) return m;
+      var copy = {};
+      for (var k in m) copy[k] = m[k];
+      copy.content = stripped;
+      return copy;
+    }
+
+    // The app context snapshot is attached only to the newest user turn at
+    // request time, so stored history stays small.
+    function withAppContext(history, ctx) {
+      if (!ctx || !history.length) return history;
+      var out = history.slice();
+      for (var i = out.length - 1; i >= 0; i--) {
+        if (out[i].role === 'user') {
+          var copy = {};
+          for (var k in out[i]) copy[k] = out[i][k];
+          copy.content = String(out[i].content) + '\n\n---\n[App Context]\n' + ctx;
+          out[i] = copy;
+          break;
+        }
+      }
+      return out;
+    }
+
+    async function cacheGet(key, loader) {
+      var entry = readCache[key];
+      var now = Date.now();
+      if (entry && entry.v && (now - entry.at) < READ_CACHE_MS) return entry.v;
+      var value = await loader();
+      if (entry) { entry.v = value; entry.at = Date.now(); }
+      return value;
+    }
+
+    function cacheDrop() {
+      var keys = ['tasks', 'projects', 'tags'];
+      for (var i = 0; i < keys.length; i++) { readCache[keys[i]].v = null; readCache[keys[i]].at = 0; }
+    }
+
+    // Any write through PluginAPI invalidates the short read cache.
+    function patchPluginWrites() {
+      var names = ['addTask', 'updateTask', 'deleteTask', 'addProject', 'updateProject',
+        'addTag', 'updateTag', 'batchUpdateForProject', 'reorderTasks'];
+      for (var i = 0; i < names.length; i++) {
+        (function (name) {
+          var fn = PluginAPI[name];
+          if (typeof fn !== 'function' || fn.__cachePatched) return;
+          var wrapped = function () { cacheDrop(); return fn.apply(PluginAPI, arguments); };
+          wrapped.__cachePatched = true;
+          PluginAPI[name] = wrapped;
+        })(names[i]);
+      }
     }
 
     function getActiveConv() {
@@ -403,7 +523,7 @@
         conversations.list.pop(); // Remove oldest
       }
       var conv = {
-        id: 'conv_' + Date.now(),
+        id: 'conv_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         title: title || 'New Chat',
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -427,7 +547,7 @@
       // Save current messages to active conv
       var cur = getActiveConv();
       if (cur) {
-        cur.messages = messages.slice(-MAX_MESSAGES);
+        cur.messages = pruneMessages(messages, MAX_MESSAGES);
         cur.updatedAt = Date.now();
       }
       conversations.activeId = id;
@@ -471,7 +591,7 @@
       if (active.title === 'New Chat' || active.title === 'Previous Chat') {
         for (var i = 0; i < messages.length; i++) {
           if (messages[i].role === 'user') {
-            var text = messages[i].content.split('\n\n---\n[App Context]')[0].trim();
+            var text = String(stripAppContext(messages[i].content)).trim();
             if (!text) return;
             var title = text.slice(0, 40);
             if (title.length < text.length) title += '...';
@@ -497,7 +617,7 @@
               title: 'Previous Chat',
               createdAt: Date.now(),
               updatedAt: Date.now(),
-              messages: oldMessages.slice(-MAX_MESSAGES)
+              messages: pruneMessages(oldMessages, MAX_MESSAGES)
             }]
           };
           messages = conversations.list[0].messages;
@@ -515,7 +635,7 @@
       for (var i = 0; i < messages.length; i++) {
         var m = messages[i];
         if (m.role === 'user') {
-          var text = m.content.split('\n\n---\n[App Context]')[0];
+          var text = stripAppContext(m.content);
           displayMessage('user', text);
         } else if (m.role === 'assistant' && m.content) {
           displayMessage('assistant', m.content);
@@ -530,6 +650,8 @@
       document.getElementById('cfg-model').value = (config && config.model) || 'gpt-4o';
       document.getElementById('cfg-maxTokens').value = (config && config.maxTokens) || 4096;
       document.getElementById('cfg-temperature').value = (config && config.temperature !== undefined) ? config.temperature : 0.7;
+      document.getElementById('cfg-stream').checked = !config || config.stream !== false;
+      document.getElementById('test-status').textContent = '';
       document.getElementById('settings-overlay').classList.remove('hidden');
     }
 
@@ -544,6 +666,7 @@
         model: document.getElementById('cfg-model').value.trim() || 'gpt-4o',
         maxTokens: parseInt(document.getElementById('cfg-maxTokens').value) || 4096,
         temperature: parseFloat(document.getElementById('cfg-temperature').value),
+        stream: document.getElementById('cfg-stream').checked,
       };
       if (isNaN(cfg.temperature)) cfg.temperature = 0.7;
 
@@ -571,6 +694,37 @@
         badge.textContent = '(' + config.model + ')';
       } else {
         badge.textContent = '';
+      }
+    }
+
+    async function testConnection() {
+      var statusEl = document.getElementById('test-status');
+      var baseUrl = (document.getElementById('cfg-baseUrl').value.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      var key = document.getElementById('cfg-apiKey').value.trim();
+      var model = document.getElementById('cfg-model').value.trim() || 'gpt-4o';
+      if (!key) {
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = 'Enter an API key first';
+        return;
+      }
+      statusEl.style.color = 'var(--chat-text-muted)';
+      statusEl.textContent = 'Testing...';
+      try {
+        var resp = await fetch(baseUrl + '/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+          body: JSON.stringify({ model: model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 })
+        });
+        if (!resp.ok) {
+          var body = '';
+          try { body = await resp.text(); } catch (e) {}
+          throw new Error('HTTP ' + resp.status + ' ' + String(body).slice(0, 120));
+        }
+        statusEl.style.color = 'var(--chat-accent)';
+        statusEl.textContent = 'OK - endpoint reachable (' + model + ')';
+      } catch (e) {
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = 'Failed: ' + (e && e.message ? e.message : String(e));
       }
     }
 
@@ -705,7 +859,14 @@
     ];
 
     // ==================== SYSTEM PROMPT ====================
-    var BASE_SYSTEM_PROMPT = 'You are an AI assistant integrated into Super Productivity, a task management app.\nYou can help users manage their tasks, projects, tags, and app state using the provided tools.\n\nRules:\n- Use tools to execute actions. Always confirm what you did.\n- Be concise. Match the user\'s language.\n- Prefer fetching tasks first to get IDs, then operate.\n- Summarize tool results human-friendly, don\'t dump raw JSON.\n- Time: 30min=1800000ms, 1h=3600000ms.\n- Current date: ' + new Date().toISOString().slice(0, 10);
+    var BASE_SYSTEM_PROMPT = 'You are an AI assistant integrated into Super Productivity, a task management app.\nYou can help users manage their tasks, projects, tags, and app state using the provided tools.\n\nRules:\n- Use tools to execute actions. Always confirm what you did.\n- Be concise. Match the user\'s language.\n- Prefer fetching tasks first to get IDs, then operate. Never invent task, project or tag IDs.\n- Summarize tool results human-friendly, don\'t dump raw JSON.\n- When a tool returns an error, explain it in one line and suggest the next step.\n- Time: 30min=1800000ms, 1h=3600000ms.\n';
+
+    function buildSystemPrompt() {
+      var now = new Date();
+      var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+      var day = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
+      return BASE_SYSTEM_PROMPT + 'Current date: ' + day + ' (local time ' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ').';
+    }
 
     // ==================== TOOL EXECUTION ====================
     async function executeTool(name, args) {
@@ -722,8 +883,15 @@
             return {success:true, task_id:id};
           }
           case 'get_tasks': {
-            var tasks = await PluginAPI.getTasks();
-            if(!args.include_done) tasks = tasks.filter(function(t){return !t.isDone;});
+            var tasks = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
+            tasks = tasks.slice();
+            if(args.include_archived && typeof PluginAPI.getArchivedTasks === 'function'){
+              try{
+                var archivedTasks = await PluginAPI.getArchivedTasks();
+                if(archivedTasks && archivedTasks.length) tasks = tasks.concat(archivedTasks);
+              }catch(e){}
+            }
+            if(!args.include_done && !args.include_archived) tasks = tasks.filter(function(t){return !t.isDone;});
             if(args.project_id) tasks = tasks.filter(function(t){return t.projectId===args.project_id;});
             if(args.tag_id) tasks = tasks.filter(function(t){return t.tagIds&&t.tagIds.indexOf(args.tag_id)!==-1;});
             if(args.search_query){var q=args.search_query.toLowerCase();tasks=tasks.filter(function(t){return(t.title&&t.title.toLowerCase().indexOf(q)!==-1)||(t.notes&&t.notes.toLowerCase().indexOf(q)!==-1);});}
@@ -749,7 +917,7 @@
             return {success:true};
           }
           case 'complete_task': {
-            var ct = await PluginAPI.getTasks();
+            var ct = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
             var found = ct.find(function(t){return t.id===args.task_id;});
             if(!found) return {error:'Task not found: '+args.task_id};
             await PluginAPI.updateTask(args.task_id, {isDone:true, doneOn:Date.now()});
@@ -759,7 +927,7 @@
             await PluginAPI.deleteTask(args.task_id);
             return {success:true};
           case 'add_tag_to_task': {
-            var at = await PluginAPI.getTasks();
+            var at = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
             var af = at.find(function(t){return t.id===args.task_id;});
             if(!af) return {error:'Task not found'};
             var atags = af.tagIds?af.tagIds.slice():[];
@@ -768,7 +936,7 @@
             return {success:true};
           }
           case 'remove_tag_from_task': {
-            var rt = await PluginAPI.getTasks();
+            var rt = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
             var rf = rt.find(function(t){return t.id===args.task_id;});
             if(!rf) return {error:'Task not found'};
             var rtags = rf.tagIds?rf.tagIds.slice():[];
@@ -779,19 +947,35 @@
             return {success:true};
           }
           case 'get_current_task': {
-            var all = await PluginAPI.getTasks();
-            var cur = all.find(function(t){return t.isDone===false && t.id===currentTaskId;});
+            var curId = await resolveCurrentTaskId();
+            if(!curId) return null;
+            var all = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
+            var cur = all.find(function(t){return t.id===curId;});
             return cur?{id:cur.id,title:cur.title,isDone:cur.isDone,projectId:cur.projectId,tagIds:cur.tagIds,timeEstimate:cur.timeEstimate}:null;
           }
           case 'start_task': {
+            var runningId = await resolveCurrentTaskId();
+            if(runningId===args.task_id) return {success:true,already_running:true};
+            var startPool = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
+            var startTarget = startPool.find(function(t){return t.id===args.task_id;});
+            if(!startTarget) return {error:'Task not found: '+args.task_id};
+            if(startTarget.isDone) return {error:'Cannot start a completed task'};
+            if(runningId) PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
             PluginAPI.dispatchAction({type:'[Task] SetCurrentTask',payload:{task:{id:args.task_id}}});
             PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
             currentTaskId = args.task_id;
-            return {success:true};
+            currentTaskKnown = true;
+            return {success:true,stopped_previous:runningId||null};
           }
           case 'stop_task': {
+            var activeId = await resolveCurrentTaskId();
+            if(!activeId){
+              if(!currentTaskKnown) return {error:'Cannot confirm whether a timer is running. Ask the user to check the app.'};
+              return {success:true,already_stopped:true};
+            }
             PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
-            return {success:true};
+            currentTaskId = null;
+            return {success:true,stopped:true};
           }
           case 'bulk_complete_tasks': {
             var results = [];
@@ -819,11 +1003,17 @@
           case 'move_task_to_project':
             await PluginAPI.updateTask(args.task_id, {projectId:args.project_id});
             return {success:true};
-          case 'reorder_tasks':
-            for(var ri2=0;ri2<args.task_ids.length;ri2++){
-              try{await PluginAPI.updateTask(args.task_ids[ri2],{_order:ri2});}catch(e){}
+          case 'reorder_tasks': {
+            if(args.context_type==='project'){
+              var allProjects = await cacheGet('projects', function(){ return PluginAPI.getAllProjects(); });
+              var reorderProject = allProjects.find(function(p){return p.id===args.context_id;});
+              if(!reorderProject) return {error:'Project not found: '+args.context_id};
+              await PluginAPI.updateProject(args.context_id,{taskIds:args.task_ids});
+              return {success:true,ordered_by:'project.taskIds'};
             }
-            return {success:true};
+            await PluginAPI.updateTask(args.context_id,{subTaskIds:args.task_ids});
+            return {success:true,ordered_by:'task.subTaskIds'};
+          }
           case 'create_task_with_subtasks': {
             var parentId = await PluginAPI.addTask({title:args.title,notes:args.notes||'',projectId:args.project_id||null,tagIds:args.tag_ids||[]});
             var subIds = [];
@@ -845,8 +1035,9 @@
             return {results:presults};
           }
           case 'get_worklog': {
-            var wtasks = await PluginAPI.getTasks();
-            var wdone = await PluginAPI.getArchivedTasks ? await PluginAPI.getArchivedTasks() : [];
+            var wtasks = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
+            var wdone = [];
+            if(typeof PluginAPI.getArchivedTasks === 'function'){ try{ wdone = (await PluginAPI.getArchivedTasks()) || []; }catch(e){} }
             var wall = wtasks.concat(wdone);
             var daily={},byProject={},byTag={},completed=0,totalEst=0,totalAct=0;
             for(var wi=0;wi<wall.length;wi++){
@@ -859,7 +1050,7 @@
 
           // ---- PROJECTS ----
           case 'get_projects':
-            return (await PluginAPI.getAllProjects()).map(function(p){return{id:p.id,title:p.title,taskCount:p.taskIds?p.taskIds.length:0};});
+            return (await cacheGet('projects', function(){ return PluginAPI.getAllProjects(); })).map(function(p){return{id:p.id,title:p.title,taskCount:p.taskIds?p.taskIds.length:0};});
           case 'create_project': {
             var pdata={title:args.title};
             if(args.description) pdata.description=args.description;
@@ -876,7 +1067,7 @@
 
           // ---- TAGS ----
           case 'get_tags':
-            return (await PluginAPI.getAllTags()).map(function(t){return{id:t.id,title:t.title,color:t.color,icon:t.icon};});
+            return (await cacheGet('tags', function(){ return PluginAPI.getAllTags(); })).map(function(t){return{id:t.id,title:t.title,color:t.color,icon:t.icon};});
           case 'create_tag': {
             var td2={title:args.title};
             if(args.color) td2.color=args.color;
@@ -905,11 +1096,25 @@
     }
 
     // ==================== CONTEXT ====================
+    async function resolveCurrentTaskId() {
+      try {
+        if (typeof PluginAPI.getAppState === 'function') {
+          var state = await PluginAPI.getAppState();
+          if (state && (state.currentTaskId !== undefined || state.currentTask)) {
+            currentTaskKnown = true;
+            currentTaskId = state.currentTaskId || (state.currentTask && state.currentTask.id) || null;
+            return currentTaskId;
+          }
+        }
+      } catch (e) {}
+      return currentTaskId;
+    }
+
     async function buildContext() {
       try {
         var tasks = await PluginAPI.getCurrentContextTasks();
-        var projects = await PluginAPI.getAllProjects();
-        var tags = await PluginAPI.getAllTags();
+        var projects = await cacheGet('projects', function(){ return PluginAPI.getAllProjects(); });
+        var tags = await cacheGet('tags', function(){ return PluginAPI.getAllTags(); });
         var active = tasks.filter(function(t){return !t.isDone;}).slice(0,30);
         var cur = currentTaskId ? tasks.find(function(t){return t.id===currentTaskId;}) : null;
         return JSON.stringify({
@@ -924,19 +1129,198 @@
     }
 
     // ==================== OPENAI API ====================
-    async function callOpenAI(msgs) {
-      var baseUrl = (config.baseUrl||'https://api.openai.com/v1').replace(/\/+$/,'');
-      var sys = BASE_SYSTEM_PROMPT;
-      var full = [{role:'system',content:sys}].concat(msgs);
-      var resp = await fetch(baseUrl+'/chat/completions',{
-        method:'POST',
-        headers:{'Content-Type':'application/json','Authorization':'Bearer '+config.apiKey},
-        body:JSON.stringify({model:config.model||'gpt-4o',messages:full,tools:tools,tool_choice:'auto',max_tokens:config.maxTokens||4096,temperature:config.temperature!==undefined?config.temperature:0.7})
-      });
-      if(!resp.ok){var t=await resp.text(); throw new Error('API '+resp.status+': '+t.slice(0,300));}
-      var data=await resp.json();
-      if(data.error) throw new Error(data.error.message||JSON.stringify(data.error));
-      return data;
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+    function buildRequestBody(payload) {
+      var body = {
+        model: config.model || 'gpt-4o',
+        messages: payload,
+        tools: tools,
+        tool_choice: 'auto',
+        max_tokens: config.maxTokens || 4096
+      };
+      if (config.temperature !== undefined && config.temperature !== null && !isNaN(config.temperature)) {
+        body.temperature = config.temperature;
+      }
+      return body;
+    }
+
+    async function httpChat(body, signal) {
+      var baseUrl = (config.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      var lastErr = null;
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        var resp = null;
+        try {
+          resp = await fetch(baseUrl + '/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + config.apiKey },
+            body: JSON.stringify(body),
+            signal: signal
+          });
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          lastErr = new Error('Network error: ' + (e && e.message ? e.message : e));
+          if (attempt === 3) throw lastErr;
+          await sleep(600 * attempt);
+          continue;
+        }
+        if (resp.ok) return resp;
+        var errText = '';
+        try { errText = await resp.text(); } catch (e2) {}
+        var err = new Error('API ' + resp.status + ': ' + String(errText).slice(0, 300));
+        err.status = resp.status;
+        err.body = String(errText);
+        if ((resp.status === 429 || resp.status >= 500) && attempt < 3) {
+          var wait = 800 * attempt;
+          var retryAfter = resp.headers && resp.headers.get ? parseInt(resp.headers.get('retry-after'), 10) : NaN;
+          if (!isNaN(retryAfter) && retryAfter > 0) wait = Math.min(retryAfter * 1000, 8000);
+          lastErr = err;
+          await sleep(wait);
+          continue;
+        }
+        throw err;
+      }
+      throw lastErr || new Error('Request failed');
+    }
+
+    function normalizeCompletion(data) {
+      if (data && data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+      var choice = data && data.choices && data.choices[0];
+      if (!choice) throw new Error('The model returned no choices');
+      var m = choice.message || {};
+      return {
+        content: m.content || '',
+        reasoning_content: m.reasoning_content || m.reasoning || null,
+        tool_calls: (m.tool_calls && m.tool_calls.length) ? m.tool_calls : null,
+        finish: choice.finish_reason || null
+      };
+    }
+
+    async function readStream(resp) {
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder();
+      var buf = '';
+      var content = '';
+      var reasoning = '';
+      var calls = [];
+      var stopped = false;
+      while (!stopped) {
+        var chunk;
+        try { chunk = await reader.read(); } catch (e) { break; }
+        if (chunk.done) break;
+        buf += decoder.decode(chunk.value, { stream: true });
+        var lines = buf.split('\n');
+        buf = lines.pop();
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].replace(/\r$/, '').trim();
+          if (!line || line.charAt(0) === ':' || line.indexOf('data:') !== 0) continue;
+          var payload = line.slice(5).trim();
+          if (payload === '[DONE]') { stopped = true; break; }
+          var parsed;
+          try { parsed = JSON.parse(payload); } catch (e3) { continue; }
+          if (parsed.error) throw new Error(parsed.error.message || 'API stream error');
+          var choice = parsed.choices && parsed.choices[0];
+          if (!choice) continue;
+          var delta = choice.delta || choice.message || {};
+          if (delta.content) { content += delta.content; onStreamText(content); }
+          if (delta.reasoning_content) reasoning += delta.reasoning_content;
+          if (delta.tool_calls) {
+            for (var t = 0; t < delta.tool_calls.length; t++) {
+              var tc = delta.tool_calls[t];
+              var idx = (tc.index === undefined || tc.index === null) ? calls.length : tc.index;
+              if (!calls[idx]) calls[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } };
+              if (tc.id && !calls[idx].id) calls[idx].id = tc.id;
+              if (tc.type) calls[idx].type = tc.type;
+              var fn = tc.function || {};
+              if (fn.name && !calls[idx].function.name) calls[idx].function.name = fn.name;
+              if (fn.arguments) calls[idx].function.arguments += fn.arguments;
+            }
+          }
+        }
+      }
+      try { reader.cancel(); } catch (e4) {}
+      var toolCalls = [];
+      for (var k = 0; k < calls.length; k++) {
+        var call = calls[k];
+        if (!call || !call.function || !call.function.name) continue;
+        if (!call.id) call.id = 'call_' + Date.now() + '_' + k;
+        if (!call.function.arguments) call.function.arguments = '{}';
+        toolCalls.push(call);
+      }
+      return { content: content, reasoning_content: reasoning || null, tool_calls: toolCalls.length ? toolCalls : null };
+    }
+
+    async function callOnce(body, signal) {
+      var resp = await httpChat(body, signal);
+      var ct = resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '';
+      if (!body.stream || ct.indexOf('application/json') !== -1 || !resp.body || !resp.body.getReader) {
+        return normalizeCompletion(await resp.json());
+      }
+      var streamed = await readStream(resp);
+      return normalizeCompletion({ choices: [{ message: streamed, finish_reason: 'stop' }] });
+    }
+
+    // Some newer models reject max_tokens / temperature; retry once with
+    // the compatibles parameter set instead of failing the whole turn.
+    async function callWithParamFallback(body, signal) {
+      try {
+        return await callOnce(body, signal);
+      } catch (e) {
+        if (!e || e.name === 'AbortError' || e.status !== 400) throw e;
+        var detail = String(e.body || e.message || '');
+        var retryBody = {};
+        for (var k in body) retryBody[k] = body[k];
+        var changed = false;
+        if (/max_tokens/i.test(detail)) {
+          delete retryBody.max_tokens;
+          retryBody.max_completion_tokens = config.maxTokens || 4096;
+          changed = true;
+        }
+        if (/temperature/i.test(detail)) { delete retryBody.temperature; changed = true; }
+        if (!changed) throw e;
+        return await callOnce(retryBody, signal);
+      }
+    }
+
+    async function chatCompletion(payload, signal) {
+      var body = buildRequestBody(payload);
+      if (config.stream === false) return callWithParamFallback(body, signal);
+      var streamBody = {};
+      for (var k in body) streamBody[k] = body[k];
+      streamBody.stream = true;
+      try {
+        var result = await callWithParamFallback(streamBody, signal);
+        if (result.content || result.tool_calls) return result;
+      } catch (e) {
+        if (!e || e.name === 'AbortError') throw e;
+        if (!(e.status === 400 || e.status === 404 || e.status === 415)) throw e;
+      }
+      // Endpoint ignored stream=true or streamed nothing usable.
+      streamPreviewReset();
+      return callWithParamFallback(body, signal);
+    }
+
+    var streamPreview = { el: null };
+
+    function streamPreviewReset() {
+      if (streamPreview.el && streamPreview.el.parentNode) streamPreview.el.parentNode.removeChild(streamPreview.el);
+      streamPreview.el = null;
+    }
+
+    function onStreamText(text) {
+      var container = document.getElementById('chat-container');
+      if (!container) return;
+      if (!streamPreview.el) {
+        var wrap = document.createElement('div');
+        wrap.className = 'message assistant';
+        var bubble = document.createElement('div');
+        bubble.className = 'msg-bubble stream-preview';
+        wrap.appendChild(bubble);
+        container.appendChild(wrap);
+        streamPreview.el = wrap;
+      }
+      streamPreview.el.querySelector('.msg-bubble').textContent = text;
+      container.scrollTop = container.scrollHeight;
     }
 
     // ==================== CHAT ====================
@@ -946,47 +1330,72 @@
 
       isProcessing = true; updateSendBtn();
       displayMessage('user', userText);
+      messages.push({ role: 'user', content: userText });
 
-      var ctx = await buildContext();
-      messages.push({role:'user',content:userText+'\n\n---\n[App Context]\n'+ctx});
+      var thinkingEl = showThinking('Thinking...');
+      var allActions = [];
+      var controller = new AbortController();
+      activeRequest = controller;
 
-      var thinkingEl = showThinking();
       try {
-        var maxRounds = 10, round = 0;
-        var response = await callOpenAI(messages);
-        var allActions = [];
-        while (round < maxRounds) {
-          var choice = response.choices && response.choices[0];
-          if (!choice) throw new Error('No response');
-          var am = choice.message;
-          if (am.tool_calls && am.tool_calls.length > 0) {
-            var asstMsg = {role:'assistant',content:am.content||null,tool_calls:am.tool_calls};
-            if(am.reasoning_content) asstMsg.reasoning_content = am.reasoning_content;
+        var ctx = await buildContext();
+        var maxRounds = 10;
+        for (var round = 0; round < maxRounds; round++) {
+          var history = messages.map(withStrippedContent);
+          history = withAppContext(trimHistory(history, MAX_CONTEXT_CHARS), ctx);
+          var payload = [{ role: 'system', content: buildSystemPrompt() }].concat(history);
+
+          streamPreviewReset();
+          var res = await chatCompletion(payload, controller.signal);
+
+          if (res.tool_calls && res.tool_calls.length) {
+            var asstMsg = { role: 'assistant', content: res.content || null, tool_calls: res.tool_calls };
+            if (res.reasoning_content) asstMsg.reasoning_content = res.reasoning_content;
             messages.push(asstMsg);
-            for (var i=0;i<am.tool_calls.length;i++) {
-              var tc=am.tool_calls[i], args={};
-              try{args=JSON.parse(tc.function.arguments);}catch(e){}
-              var result=await executeTool(tc.function.name,args);
-              allActions.push({name:tc.function.name,args:args,result:result});
-              messages.push({role:'tool',tool_call_id:tc.id,content:JSON.stringify(result).slice(0,6000)});
+            for (var i = 0; i < res.tool_calls.length; i++) {
+              var tc = res.tool_calls[i];
+              var args = {};
+              try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {}
+              setThinkingText(thinkingEl, 'Running ' + tc.function.name + '...');
+              var result = await executeTool(tc.function.name, args);
+              allActions.push({ name: tc.function.name, args: args, result: result });
+              messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 6000) });
             }
-            response=await callOpenAI(messages); round++;
-          } else {
-            var finalMsg = {role:'assistant',content:am.content};
-            if(am.reasoning_content) finalMsg.reasoning_content = am.reasoning_content;
-            messages.push(finalMsg);
-            removeThinking(thinkingEl);
-            if(allActions.length>0) displayActions(allActions);
-            displayMessage('assistant',am.content||'(No response)');
-            break;
+            continue;
           }
+
+          var finalMsg = { role: 'assistant', content: res.content || '' };
+          if (res.reasoning_content) finalMsg.reasoning_content = res.reasoning_content;
+          messages.push(finalMsg);
+          removeThinking(thinkingEl);
+          thinkingEl = null;
+          streamPreviewReset();
+          if (allActions.length > 0) displayActions(allActions);
+          if (res.content) displayMessage('assistant', res.content);
+          else displayError('The model returned no text.');
+          break;
         }
-        if(round>=maxRounds){removeThinking(thinkingEl);if(allActions.length>0)displayActions(allActions);displayMessage('assistant','⚠️ Max rounds reached.');}
-      } catch(e) { removeThinking(thinkingEl); displayError(e.message); }
-      isProcessing=false; updateSendBtn();
-      autoNameConversation();
-      updateConvSelector();
-      saveConversations();
+        if (thinkingEl) {
+          removeThinking(thinkingEl);
+          thinkingEl = null;
+          streamPreviewReset();
+          if (allActions.length > 0) displayActions(allActions);
+          displayError('Stopped after ' + maxRounds + ' tool rounds.');
+        }
+      } catch (e) {
+        removeThinking(thinkingEl);
+        streamPreviewReset();
+        if (allActions.length > 0) displayActions(allActions);
+        if (e && e.name === 'AbortError') displayError('Stopped');
+        else displayError(e && e.message ? e.message : String(e));
+      } finally {
+        activeRequest = null;
+        isProcessing = false;
+        updateSendBtn();
+        autoNameConversation();
+        updateConvSelector();
+        scheduleSaveConversations(200);
+      }
     }
 
     // ==================== MARKDOWN RENDERER ====================
@@ -1006,9 +1415,10 @@
     function renderMarkdown(md) {
       // Extract code blocks first to protect them from escaping
       var codeBlocks = [];
-      md = md.replace(/```(\w*)\n([\s\S]*?)```/g, function(_, lang, code) {
-        codeBlocks.push({ lang: lang, code: code });
-        return '%%CODEBLOCK_' + (codeBlocks.length - 1) + '%%';
+      // Fenced blocks: also handle ``` vs ~~~ and a missing closing fence.
+      md = md.replace(/^[ \t]*(```|~~~)([^\n]*)\n([\s\S]*?)(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm, function(_, fence, info, code) {
+        codeBlocks.push({ lang: info, code: code });
+        return '\u0000CB' + (codeBlocks.length - 1) + '\u0000';
       });
 
       // Protect inline code
@@ -1056,10 +1466,10 @@
         return '<table><thead>'+thead+'</thead><tbody>'+rows.join('')+'</tbody></table>';
       });
 
-      // Unordered lists
-      md = md.replace(/^(?:- (.+)\n?)+/gm, function(match) {
+      // Unordered lists (- * + markers)
+      md = md.replace(/^(?:[-*+] (.+)\n?)+/gm, function(match) {
         var items = match.trim().split('\n').map(function(line) {
-          return '<li>' + line.replace(/^- /, '') + '</li>';
+          return '<li>' + line.replace(/^[-*+] /, '') + '</li>';
         });
         return '<ul>' + items.join('') + '</ul>';
       });
@@ -1086,7 +1496,7 @@
       md = md.replace(/(<\/h[1-4]>|<\/ul>|<\/ol>|<\/table>|<hr>|<\/blockquote>|<\/pre>)\s*<\/p>/g, '$1');
 
       // Restore code blocks
-      md = md.replace(/%%CODEBLOCK_(\d+)%%/g, function(_, i) {
+      md = md.replace(/\u0000CB(\d+)\u0000/g, function(_, i) {
         var cb = codeBlocks[parseInt(i)];
         return '<pre><code>' + escapeHtml(cb.code.replace(/\n$/, '')) + '</code></pre>';
       });
@@ -1128,11 +1538,19 @@
       var d=document.createElement('div'); d.className='error-banner'; d.textContent='⚠ '+msg;
       d.onclick=function(){d.remove();}; c.appendChild(d); c.scrollTop=c.scrollHeight;
     }
-    function showThinking() {
+    function showThinking(text) {
       var c=document.getElementById('chat-container');
       var d=document.createElement('div'); d.className='message assistant';
-      d.innerHTML='<div class="thinking"><div class="thinking-dots"><span></span><span></span><span></span></div>Thinking...</div>';
+      d.innerHTML='<div class="thinking"><div class="thinking-dots"><span></span><span></span><span></span></div><span class="thinking-text"></span></div>';
+      d.querySelector('.thinking-text').textContent=text||'Thinking...';
       c.appendChild(d); c.scrollTop=c.scrollHeight; return d;
+    }
+    function setThinkingText(el,text){
+      if(!el)return;
+      var t=el.querySelector('.thinking-text');
+      if(t)t.textContent=text;
+      var c=document.getElementById('chat-container');
+      if(c)c.scrollTop=c.scrollHeight;
     }
     function removeThinking(el){if(el&&el.parentNode)el.parentNode.removeChild(el);}
     function showWelcome() {
@@ -1154,7 +1572,8 @@
     function showSnack(msg) {
       var c=document.getElementById('chat-container');
       var d=document.createElement('div'); d.className='action-card success'; d.style.cssText='max-width:100%;justify-content:center;margin:8px 0;';
-      d.innerHTML='<span class="action-icon">✓</span><span>'+msg+'</span>';
+      d.innerHTML='<span class="action-icon">✓</span><span></span>';
+      d.querySelector('span:last-child').textContent=msg;
       c.appendChild(d); setTimeout(function(){d.remove();},3000);
     }
     function quickSend(text) {
@@ -1164,7 +1583,16 @@
     function autoResize() {
       var i=document.getElementById('input'); i.style.height='auto'; i.style.height=Math.min(i.scrollHeight,120)+'px';
     }
-    function updateSendBtn(){document.getElementById('send-btn').disabled=isProcessing;}
+    function updateSendBtn(){
+      var b=document.getElementById('send-btn');
+      if(!b)return;
+      b.disabled=false;
+      b.classList.toggle('stop', isProcessing);
+      b.title=isProcessing?'Stop':'Send';
+    }
+    function stopGeneration(){
+      if(activeRequest){ try{ activeRequest.abort(); }catch(e){} }
+    }
     function clearConversation(){
       messages.length = 0;
       showWelcome();
@@ -1244,7 +1672,15 @@
       input.addEventListener('keydown',function(e){
         if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();var t=input.value;if(t.trim()){sendMessage(t);input.value='';autoResize();}}
       });
-      sendBtn.addEventListener('click',function(){var t=input.value;if(t.trim()){sendMessage(t);input.value='';autoResize();}});
+      sendBtn.addEventListener('click',function(){
+        if(isProcessing){ stopGeneration(); return; }
+        var t=input.value;if(t.trim()){sendMessage(t);input.value='';autoResize();}
+      });
+      document.getElementById('settings-test').addEventListener('click',testConnection);
+      window.addEventListener('beforeunload',function(){
+        stopGeneration();
+        if(saveTimer){ clearTimeout(saveTimer); saveTimer=null; saveConversations(); }
+      });
       settingsBtn.addEventListener('click',openSettings);
       settingsSave.addEventListener('click',doSaveSettings);
       settingsCancel.addEventListener('click',closeSettings);
@@ -1307,6 +1743,7 @@
 
     async function initPlugin() {
       setupEventListeners();
+      patchPluginWrites();
       var hasConfig = await loadConfig();
       updateModelBadge();
 
