@@ -74,6 +74,23 @@ Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, et
 | `planned_for_today` | Planned for today |
 | `recurring_only` | Only recurring tasks |
 
+## Network transport (v1.9.0+)
+
+Plugin iframes are served through `srcdoc` and, per the plugin guide, "remote assets
+depend on the app/runtime CSP and should not be relied on". On the Android app a direct
+`fetch()` from the panel hangs before the response headers and never settles — not even
+after `abort()`. So:
+
+1. The plugin first tries `fetch` (the only way to stream) and races it against a 12s
+   deadline (`Promise.race`, because abort does not settle a stuck fetch in that WebView).
+2. On timeout it switches to `PluginAPI.request`, the host's guarded HTTP bridge, and
+   stores `transport: "bridge"` in its config, so later turns skip step 1.
+3. `manifest.json` therefore declares `"http"` in `permissions`, an `allowedHosts` list and
+   a `dataSharing` block (the host rejects `PluginAPI.request` without the first two).
+
+Consequence: replies are not streamed in the app (the bridge returns whole JSON). The
+Stream toggle still applies to runtimes where direct `fetch` works.
+
 ## How requests are built (v1.8.0+)
 
 - The app context snapshot (current tasks, projects, tags) is attached **only to the newest user turn at request time** and is never persisted, so stored history stays small and each follow-up costs fewer tokens.
