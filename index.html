@@ -487,6 +487,13 @@
       return value;
     }
 
+    function withTimeout(promise, ms, fallback) {
+      return Promise.race([
+        Promise.resolve(promise).catch(function () { return fallback; }),
+        new Promise(function (resolve) { setTimeout(function () { resolve(fallback); }, ms); })
+      ]);
+    }
+
     function cacheDrop() {
       var keys = ['tasks', 'projects', 'tags'];
       for (var i = 0; i < keys.length; i++) { readCache[keys[i]].v = null; readCache[keys[i]].at = 0; }
@@ -870,6 +877,10 @@
 
     // ==================== TOOL EXECUTION ====================
     async function executeTool(name, args) {
+      return withTimeout(executeToolInner(name, args), 20000, { error: 'Tool timed out: ' + name });
+    }
+
+    async function executeToolInner(name, args) {
       try {
         switch (name) {
           // ---- TASKS ----
@@ -1112,9 +1123,10 @@
 
     async function buildContext() {
       try {
-        var tasks = await PluginAPI.getCurrentContextTasks();
-        var projects = await cacheGet('projects', function(){ return PluginAPI.getAllProjects(); });
-        var tags = await cacheGet('tags', function(){ return PluginAPI.getAllTags(); });
+        // A host call that never settles must not block the whole turn.
+        var tasks = (await withTimeout(PluginAPI.getCurrentContextTasks(), 4000, [])) || [];
+        var projects = (await withTimeout(cacheGet('projects', function(){ return PluginAPI.getAllProjects(); }), 4000, [])) || [];
+        var tags = (await withTimeout(cacheGet('tags', function(){ return PluginAPI.getAllTags(); }), 4000, [])) || [];
         var active = tasks.filter(function(t){return !t.isDone;}).slice(0,30);
         var cur = currentTaskId ? tasks.find(function(t){return t.id===currentTaskId;}) : null;
         return JSON.stringify({

@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
 
         msgs = body.get("messages", [])
         auth = self.headers.get("Authorization") or ""
-        if "test-key" not in auth:
+        if not auth.startswith("Bearer "):
             return self._send(401, '{"error":{"message":"bad key"}}')
 
         has_tool_result = any(m.get("role") == "tool" for m in msgs)
@@ -87,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
             len(msgs), body.get("stream"), bool(body.get("tools")), has_tool_result))
 
         if not has_tool_result:
+            if body.get("stream"):
+                return self._stream_tool_call()
             payload = {
                 "id": "chatcmpl-mock-1",
                 "object": "chat.completion",
@@ -107,16 +109,57 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(payload))
 
         tool_contents = [m.get("content", "") for m in msgs if m.get("role") == "tool"]
+        answer = final_text(tool_contents[0][:120] if tool_contents else "no tools")
+
+        if body.get("stream"):
+            return self._stream_answer(answer)
+
         payload = {
             "id": "chatcmpl-mock-2",
             "object": "chat.completion",
             "choices": [{
                 "index": 0,
                 "finish_reason": "stop",
-                "message": {"role": "assistant", "content": final_text(tool_contents[0][:120] if tool_contents else "no tools")}
+                "message": {"role": "assistant", "content": answer}
             }]
         }
         return self._send(200, json.dumps(payload))
+
+    def _sse_headers(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.close_connection = True
+        return lambda obj: (self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8")), self.wfile.flush())
+
+    def _sse_done(self):
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def _stream_tool_call(self):
+        """Real SSE stream that ends in a tool_call with fragmented arguments."""
+        emit = self._sse_headers()
+        emit({"choices": [{"delta": {"role": "assistant", "content": "Let me"}}]})
+        emit({"choices": [{"delta": {"content": " check your tasks."}}]})
+        emit({"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "call_mock_1", "type": "function",
+            "function": {"name": "get_tasks", "arguments": ""}}]}}]})
+        for frag in ['{"planned', '_for_today":', 'false}']:
+            emit({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": frag}}]}}]})
+        emit({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+        self._sse_done()
+
+    def _stream_answer(self, answer):
+        """Real SSE stream of the final markdown answer."""
+        emit = self._sse_headers()
+        step = max(1, len(answer) // 8)
+        for i in range(0, len(answer), step):
+            emit({"choices": [{"delta": {"content": answer[i:i + step]}}]})
+        emit({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        self._sse_done()
 
 
 if __name__ == "__main__":

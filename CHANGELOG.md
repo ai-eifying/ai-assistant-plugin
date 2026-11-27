@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.1 — in-app robustness
+
+- `buildContext()` and every tool call are now bounded by a timeout (4s / 20s). A host API call that never settles can no longer wedge the chat in "Thinking..." forever — the turn proceeds without context, or the tool reports `Tool timed out: <name>` to the model.
+- `tests/e2e/server.py` now streams real SSE (text deltas and fragmented `tool_calls`), so the streaming parser can be exercised end to end locally.
+
 ## 1.8.0 — optimization pass
 
 ### Fixed
