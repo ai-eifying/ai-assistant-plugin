@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.9.1 — make the bridge fallback actually run
+
+- The 12s first-response deadline abort was reported as `AbortError`, which the turn treated as a user Stop, so the `PluginAPI.request` fallback never ran. A deadline abort is now an ordinary error and the bridge is tried.
+- The 90s watchdog resets the panel instead of only aborting a fetch the WebView never rejects.
+
 ## 1.9.0 — align with the current plugin API docs
 
 Following `docs/plugin-development.md` (master) and `@super-productivity/plugin-api` `types.ts`:

@@ -1382,7 +1382,9 @@
 
     async function viaFetch(body, signal, deadlineMs) {
       var inner = roundController(signal);
+      var deadlineHit = false;
       var timer = setTimeout(function () {
+        deadlineHit = true;
         diag('no response headers within ' + deadlineMs + 'ms, giving up on fetch');
         try { inner.abort(); } catch (e) {}
       }, deadlineMs);
@@ -1400,6 +1402,10 @@
         }
         streamPreviewReset();
         return await callWithParamFallback(body, inner.signal);
+      } catch (e) {
+        // Our own deadline must not be mistaken for the user pressing Stop.
+        if (deadlineHit && !(signal && signal.aborted)) throw new Error('fetch deadline exceeded');
+        throw e;
       } finally {
         clearTimeout(timer);
       }
@@ -1462,8 +1468,9 @@
       activeRequest = controller;
       var watchdog = setTimeout(function () {
         if (myToken === runToken) {
-          diag('watchdog: still running after 90s, aborting');
+          diag('watchdog: still running after 90s, resetting the panel');
           try { controller.abort(); } catch (e) {}
+          stopGeneration();
         }
       }, 90000);
 
