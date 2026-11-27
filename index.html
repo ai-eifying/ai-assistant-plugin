@@ -319,6 +319,13 @@
       </div>
       <div class="settings-field">
         <label class="settings-inline">
+          <input type="checkbox" id="cfg-prefer-fetch" />
+          <span>Try direct network first (needed for streaming)</span>
+        </label>
+        <div class="model-info">Off by default: the app's Android WebView stalls direct requests. Turning it on costs ~12s per request when direct access does not work.</div>
+      </div>
+      <div class="settings-field">
+        <label class="settings-inline">
           <input type="checkbox" id="cfg-debug" />
           <span>Show request diagnostics</span>
         </label>
@@ -670,6 +677,7 @@
       document.getElementById('cfg-temperature').value = (config && config.temperature !== undefined) ? config.temperature : 0.7;
       document.getElementById('cfg-stream').checked = !config || config.stream !== false;
       document.getElementById('cfg-debug').checked = !config || config.debug !== false;
+      document.getElementById('cfg-prefer-fetch').checked = !!(config && (config.preferFetch === true || config.transport === 'fetch'));
       document.getElementById('test-status').textContent = '';
       document.getElementById('settings-overlay').classList.remove('hidden');
     }
@@ -687,7 +695,7 @@
         temperature: parseFloat(document.getElementById('cfg-temperature').value),
         stream: document.getElementById('cfg-stream').checked,
         debug: document.getElementById('cfg-debug').checked,
-        transport: config && config.transport ? config.transport : undefined,
+        preferFetch: document.getElementById('cfg-prefer-fetch').checked,
       };
       if (isNaN(cfg.temperature)) cfg.temperature = 0.7;
 
@@ -1423,21 +1431,28 @@
       }
     }
 
+    function preferDirectFetch() {
+      return config && (config.preferFetch === true || config.transport === 'fetch');
+    }
+
     async function chatCompletion(payload, signal) {
       var body = buildRequestBody(payload);
-      if (config.transport !== 'bridge') {
+      var bridge = bridgeAvailable();
+      if (!bridge) return viaFetch(body, signal, 20000);   // desktop/web: no bridge at all
+      if (preferDirectFetch()) {
+        // Opt-in only: direct fetch is the only streaming path, but in the
+        // Android app it hangs before the response headers.
         try {
           return await viaFetch(body, signal, 12000);
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
-          if (!bridgeAvailable()) throw e;
           diag('direct fetch unusable (' + (e && e.message ? e.message : e) + '), switching to PluginAPI.request');
           config.transport = 'bridge';
-          saveConfig(config);
+          config.preferFetch = false;
+          try { saveConfig(config); } catch (e2) {}
         }
       }
-      if (bridgeAvailable()) return bridgeChat(body);
-      throw new Error('No usable transport: the host offers no PluginAPI.request and direct fetch failed.');
+      return bridgeChat(body);
     }
 
     var streamPreview = { el: null };

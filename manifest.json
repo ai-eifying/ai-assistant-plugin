@@ -2,7 +2,7 @@
   "name": "AI Assistant",
   "id": "ai-assistant",
   "manifestVersion": 1,
-  "version": "1.9.2",
+  "version": "1.9.4",
   "minSupVersion": "13.0.0",
   "description": "OpenAI-powered AI assistant that can manage your tasks, projects, and tags via natural language, with streaming replies and a stop button.",
   "author": "Community",

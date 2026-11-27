@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.4 — no more 12s probe by default
+
+`PluginAPI.request` (the host bridge) is now the default transport as soon as the host
+offers it. Direct `fetch` is opt-in via *Try direct network first (needed for streaming)*,
+because in the Android app it stalls for 12s before the fallback — and that probe was
+paid on every request that started with a fresh config.
+
+## 1.9.3 — repack for install
+
+No behavioural change: the 1.9.2 archive was rebuilt under the same file name, which left a stale MediaStore entry and made the installer read a truncated ZIP ("解压失败"). Repacked as a new file name.
+
 ## 1.9.2 — deadline that does not depend on abort
 
 In the app's WebView a fetch stuck before the response headers never settles, not even after `abort()`, so the 1.9.1 deadline never fired its fallback. The direct-fetch attempt is now raced against a timer (`Promise.race`): after 12s the turn abandons it and continues with `PluginAPI.request`. The orphaned request is left to die on its own.
