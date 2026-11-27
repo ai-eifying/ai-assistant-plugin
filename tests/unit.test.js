@@ -191,6 +191,21 @@ function sseResponse(chunks) {
   ok('system prompt has fresh date', /Current date: \d{4}-\d{2}-\d{2}/.test(sys), sys.slice(-80));
   ok('system prompt has no app context', !sys.includes('App Context'));
 
+  // ---------- host bridge transport (PluginAPI.request) ----------
+  sandbox.config = { apiKey: 'k', baseUrl: 'https://api.example/v1', model: 'm', maxTokens: 100, transport: 'bridge' };
+  let bridgeCalls = 0;
+  sandbox.PluginAPI.request = async (url, opts) => {
+    bridgeCalls++;
+    eq('bridge url', url, 'https://api.example/v1/chat/completions');
+    ok('bridge body drops stream', JSON.parse(JSON.stringify(opts.body)).stream === undefined);
+    eq('bridge auth header', opts.headers.Authorization, 'Bearer k');
+    return { choices: [{ message: { content: 'from bridge' } }] };
+  };
+  sandbox.fetch = async () => { throw new Error('fetch must not be used when transport=bridge'); };
+  const bridged = await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal);
+  eq('bridge content', bridged.content, 'from bridge');
+  eq('bridge calls', bridgeCalls, 1);
+
   console.log('PASS ' + pass + ' / FAIL ' + fails.length);
   fails.forEach((f) => console.log('  ✗ ' + f));
   process.exit(fails.length ? 1 : 0);

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.9.0 — align with the current plugin API docs
+
+Following `docs/plugin-development.md` (master) and `@super-productivity/plugin-api` `types.ts`:
+
+- **Network access now uses the documented path.** Direct `fetch` from the iframe is not part of the plugin contract ("remote assets depend on the app/runtime CSP"), so the plugin first tries `fetch` (the only way to stream) with a 12s first-response deadline and then falls back to `PluginAPI.request`, which is the host's guarded HTTP bridge. The working transport is remembered in the config.
+- `manifest.json` declares `"http"` in `permissions` plus `allowedHosts` (`api.deepseek.com`, `api.openai.com`, `openrouter.ai`, `localhost`, `127.0.0.1`) — without them the host rejects `PluginAPI.request`. It also declares `dataSharing`, so the install dialog can state what leaves the device.
+- `buildContext()` falls back to `getTasks()` when `getCurrentContextTasks()` is missing or slow, because iframe plugins only receive a filtered API surface.
+- Diagnostics name the transport in use (`POST …` vs `POST(bridge) …`).
+
 ## 1.8.2 — in-panel request diagnostics
 
 - Each request now prints its phases into the chat (endpoint, model, `stream` flag, HTTP status, content-type, body/reader availability, first chunk size, stream end, errors and aborts). The host iframe console is not reachable on a phone, so the panel is the only place to look.

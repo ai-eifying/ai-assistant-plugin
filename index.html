@@ -687,6 +687,7 @@
         temperature: parseFloat(document.getElementById('cfg-temperature').value),
         stream: document.getElementById('cfg-stream').checked,
         debug: document.getElementById('cfg-debug').checked,
+        transport: config && config.transport ? config.transport : undefined,
       };
       if (isNaN(cfg.temperature)) cfg.temperature = 0.7;
 
@@ -1136,8 +1137,14 @@
 
     async function buildContext() {
       try {
-        // A host call that never settles must not block the whole turn.
-        var tasks = (await withTimeout(PluginAPI.getCurrentContextTasks(), 4000, [])) || [];
+        // A host call that never settles must not block the whole turn, and
+        // the iframe API surface is filtered: fall back to getTasks() when the
+        // context reader is unavailable or slow.
+        var tasks = await withTimeout(PluginAPI.getCurrentContextTasks(), 3000, null);
+        if (!tasks || !tasks.length) {
+          diag('context reader unavailable/empty, using getTasks()');
+          tasks = (await withTimeout(PluginAPI.getTasks(), 3000, [])) || [];
+        }
         var projects = (await withTimeout(cacheGet('projects', function(){ return PluginAPI.getAllProjects(); }), 4000, [])) || [];
         var tags = (await withTimeout(cacheGet('tags', function(){ return PluginAPI.getAllTags(); }), 4000, [])) || [];
         var active = tasks.filter(function(t){return !t.isDone;}).slice(0,30);
@@ -1334,22 +1341,85 @@
       }
     }
 
+    function bridgeAvailable() {
+      return typeof PluginAPI !== 'undefined' && typeof PluginAPI.request === 'function';
+    }
+
+    // PluginAPI.request is the documented way for a plugin to reach the network:
+    // it needs the "http" permission plus an "allowedHosts" entry, and the host
+    // applies its URL/private-network guards. It returns a complete JSON body,
+    // so it cannot stream.
+    async function bridgeChat(body) {
+      var baseUrl = (config.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      var bridgeBody = {};
+      for (var k in body) bridgeBody[k] = body[k];
+      delete bridgeBody.stream;
+      diagT0 = Date.now();
+      diag('POST(bridge) ' + baseUrl + '/chat/completions model=' + (bridgeBody.model || '?') +
+        ' msgs=' + (bridgeBody.messages ? bridgeBody.messages.length : 0));
+      var data = await PluginAPI.request(baseUrl + '/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + config.apiKey },
+        body: bridgeBody,
+        timeout: 120000,
+        responseType: 'json'
+      });
+      diag('bridge answered in ' + (Date.now() - diagT0) + 'ms');
+      return normalizeCompletion(data);
+    }
+
+    // A private controller per round: the first-byte deadline and the bridge
+    // fallback must be able to abort without killing the caller's controller.
+    function roundController(outer) {
+      var inner = new AbortController();
+      if (outer) {
+        var abort = function () { try { inner.abort(); } catch (e) {} };
+        if (outer.aborted) abort();
+        else if (outer.addEventListener) outer.addEventListener('abort', abort);
+      }
+      return inner;
+    }
+
+    async function viaFetch(body, signal, deadlineMs) {
+      var inner = roundController(signal);
+      var timer = setTimeout(function () {
+        diag('no response headers within ' + deadlineMs + 'ms, giving up on fetch');
+        try { inner.abort(); } catch (e) {}
+      }, deadlineMs);
+      try {
+        if (config.stream === false) return await callWithParamFallback(body, inner.signal);
+        var streamBody = {};
+        for (var k in body) streamBody[k] = body[k];
+        streamBody.stream = true;
+        try {
+          var result = await callWithParamFallback(streamBody, inner.signal);
+          if (result.content || result.tool_calls) return result;
+        } catch (e) {
+          if (!e || e.name === 'AbortError' || signal && signal.aborted) throw e;
+          if (!(e.status === 400 || e.status === 404 || e.status === 415)) throw e;
+        }
+        streamPreviewReset();
+        return await callWithParamFallback(body, inner.signal);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async function chatCompletion(payload, signal) {
       var body = buildRequestBody(payload);
-      if (config.stream === false) return callWithParamFallback(body, signal);
-      var streamBody = {};
-      for (var k in body) streamBody[k] = body[k];
-      streamBody.stream = true;
-      try {
-        var result = await callWithParamFallback(streamBody, signal);
-        if (result.content || result.tool_calls) return result;
-      } catch (e) {
-        if (!e || e.name === 'AbortError') throw e;
-        if (!(e.status === 400 || e.status === 404 || e.status === 415)) throw e;
+      if (config.transport !== 'bridge') {
+        try {
+          return await viaFetch(body, signal, 12000);
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          if (!bridgeAvailable()) throw e;
+          diag('direct fetch unusable (' + (e && e.message ? e.message : e) + '), switching to PluginAPI.request');
+          config.transport = 'bridge';
+          saveConfig(config);
+        }
       }
-      // Endpoint ignored stream=true or streamed nothing usable.
-      streamPreviewReset();
-      return callWithParamFallback(body, signal);
+      if (bridgeAvailable()) return bridgeChat(body);
+      throw new Error('No usable transport: the host offers no PluginAPI.request and direct fetch failed.');
     }
 
     var streamPreview = { el: null };
