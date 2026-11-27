@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.2 — in-panel request diagnostics
+
+- Each request now prints its phases into the chat (endpoint, model, `stream` flag, HTTP status, content-type, body/reader availability, first chunk size, stream end, errors and aborts). The host iframe console is not reachable on a phone, so the panel is the only place to look.
+- Stop now resets the panel immediately (guarded by a run token) even if the transport never settles, and a 90s watchdog aborts a request that never completes.
+- New setting: *Show request diagnostics* (on by default, `config.debug = false` silences it).
+
 ## 1.8.1 — in-app robustness
 
 - `buildContext()` and every tool call are now bounded by a timeout (4s / 20s). A host API call that never settles can no longer wedge the chat in "Thinking..." forever — the turn proceeds without context, or the tool reports `Tool timed out: <name>` to the model.

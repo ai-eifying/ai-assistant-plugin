@@ -148,6 +148,7 @@
     .send-btn.stop svg { display: none; }
     .send-btn.stop::after { content: '■'; font-size: 12px; line-height: 1; }
     .msg-bubble.stream-preview { white-space: pre-wrap; color: var(--chat-text-muted); font-style: italic; }
+    .diag-line { font-size: 10px; line-height: 1.35; color: var(--chat-text-muted); font-family: 'SF Mono', 'Fira Code', monospace; opacity: .8; margin: 1px 0 1px 6px; word-break: break-all; }
     .btn-test { background: var(--chat-bg); color: var(--chat-primary); border: 1px solid var(--chat-primary) !important; }
     .settings-inline { display: flex !important; align-items: center; gap: 6px; font-size: 12px; color: var(--chat-text); }
     .settings-inline input { width: auto !important; padding: 0 !important; }
@@ -316,6 +317,13 @@
         </label>
         <div class="model-info">Turn off if the endpoint rejects streamed tool calls</div>
       </div>
+      <div class="settings-field">
+        <label class="settings-inline">
+          <input type="checkbox" id="cfg-debug" />
+          <span>Show request diagnostics</span>
+        </label>
+        <div class="model-info">Prints each request phase into the chat (endpoint, status, stream)</div>
+      </div>
       <div id="test-status" class="model-info"></div>
       <div class="settings-actions">
         <button class="btn-test" id="settings-test">Test</button>
@@ -339,6 +347,9 @@
     var currentTaskId = null;
     var currentTaskKnown = false;   // true once the host reported an explicit timer state
     var activeRequest = null;       // AbortController of the in-flight request
+    var runToken = 0;               // guards against late results after Stop
+    var currentThinking = null;     // live thinking bubble, so Stop can clear it
+    var diagT0 = 0;                 // request start time, used by diag()
     var saveTimer = null;           // debounced conversation save
     var readCache = { tasks: { v: null, at: 0 }, projects: { v: null, at: 0 }, tags: { v: null, at: 0 } };
     var READ_CACHE_MS = 2000;       // short read cache to avoid repeated PluginAPI round-trips
@@ -658,6 +669,7 @@
       document.getElementById('cfg-maxTokens').value = (config && config.maxTokens) || 4096;
       document.getElementById('cfg-temperature').value = (config && config.temperature !== undefined) ? config.temperature : 0.7;
       document.getElementById('cfg-stream').checked = !config || config.stream !== false;
+      document.getElementById('cfg-debug').checked = !config || config.debug !== false;
       document.getElementById('test-status').textContent = '';
       document.getElementById('settings-overlay').classList.remove('hidden');
     }
@@ -674,6 +686,7 @@
         maxTokens: parseInt(document.getElementById('cfg-maxTokens').value) || 4096,
         temperature: parseFloat(document.getElementById('cfg-temperature').value),
         stream: document.getElementById('cfg-stream').checked,
+        debug: document.getElementById('cfg-debug').checked,
       };
       if (isNaN(cfg.temperature)) cfg.temperature = 0.7;
 
@@ -1157,9 +1170,24 @@
       return body;
     }
 
+    // Diagnostics are rendered inside the panel: the host iframe console is
+    // not reachable from a phone, so the UI is the only place to look.
+    function diag(text) {
+      if (config && config.debug === false) return;
+      var container = document.getElementById('chat-container');
+      if (!container) return;
+      var line = document.createElement('div');
+      line.className = 'diag-line';
+      line.textContent = (diagT0 ? (Date.now() - diagT0) + 'ms ' : '') + text;
+      container.appendChild(line);
+      container.scrollTop = container.scrollHeight;
+    }
+
     async function httpChat(body, signal) {
       var baseUrl = (config.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
       var lastErr = null;
+      diagT0 = Date.now();
+      diag('POST ' + baseUrl + '/chat/completions model=' + (body.model || '?') + ' stream=' + (body.stream ? 1 : 0) + ' msgs=' + (body.messages ? body.messages.length : 0));
       for (var attempt = 1; attempt <= 3; attempt++) {
         var resp = null;
         try {
@@ -1170,16 +1198,22 @@
             signal: signal
           });
         } catch (e) {
+          diag('fetch threw: ' + (e && e.name) + ' ' + (e && e.message ? e.message : e));
           if (e && e.name === 'AbortError') throw e;
           lastErr = new Error('Network error: ' + (e && e.message ? e.message : e));
           if (attempt === 3) throw lastErr;
           await sleep(600 * attempt);
           continue;
         }
-        if (resp.ok) return resp;
+        if (resp.ok) {
+          diag('HTTP ' + resp.status + ' ct=' + (resp.headers && resp.headers.get ? resp.headers.get('content-type') : '?') +
+            ' body=' + (!!resp.body) + ' reader=' + !!(resp.body && resp.body.getReader));
+          return resp;
+        }
         var errText = '';
         try { errText = await resp.text(); } catch (e2) {}
         var err = new Error('API ' + resp.status + ': ' + String(errText).slice(0, 300));
+        diag('HTTP ' + resp.status + ' error=' + String(errText).slice(0, 120));
         err.status = resp.status;
         err.body = String(errText);
         if ((resp.status === 429 || resp.status >= 500) && attempt < 3) {
@@ -1216,10 +1250,13 @@
       var reasoning = '';
       var calls = [];
       var stopped = false;
+      var chunkCount = 0;
       while (!stopped) {
         var chunk;
-        try { chunk = await reader.read(); } catch (e) { break; }
-        if (chunk.done) break;
+        try { chunk = await reader.read(); } catch (e) { diag('reader.read failed: ' + (e && e.name) + ' ' + (e && e.message)); break; }
+        if (chunk.done) { diag('reader done after ' + chunkCount + ' chunks'); break; }
+        chunkCount++;
+        if (chunkCount === 1) diag('first chunk ' + (chunk.value ? chunk.value.length : 0) + 'B');
         buf += decoder.decode(chunk.value, { stream: true });
         var lines = buf.split('\n');
         buf = lines.pop();
@@ -1266,9 +1303,12 @@
       var resp = await httpChat(body, signal);
       var ct = resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '';
       if (!body.stream || ct.indexOf('application/json') !== -1 || !resp.body || !resp.body.getReader) {
+        diag('reading json body (stream=' + (body.stream ? 1 : 0) + ')');
         return normalizeCompletion(await resp.json());
       }
+      diag('reading SSE stream');
       var streamed = await readStream(resp);
+      diag('stream end: content=' + (streamed.content || '').length + ' chars tool_calls=' + ((streamed.tool_calls || []).length));
       return normalizeCompletion({ choices: [{ message: streamed, finish_reason: 'stop' }] });
     }
 
@@ -1345,9 +1385,17 @@
       messages.push({ role: 'user', content: userText });
 
       var thinkingEl = showThinking('Thinking...');
+      currentThinking = thinkingEl;
+      var myToken = ++runToken;
       var allActions = [];
       var controller = new AbortController();
       activeRequest = controller;
+      var watchdog = setTimeout(function () {
+        if (myToken === runToken) {
+          diag('watchdog: still running after 90s, aborting');
+          try { controller.abort(); } catch (e) {}
+        }
+      }, 90000);
 
       try {
         var ctx = await buildContext();
@@ -1401,6 +1449,8 @@
         if (e && e.name === 'AbortError') displayError('Stopped');
         else displayError(e && e.message ? e.message : String(e));
       } finally {
+        clearTimeout(watchdog);
+        if (currentThinking === thinkingEl) currentThinking = null;
         activeRequest = null;
         isProcessing = false;
         updateSendBtn();
@@ -1603,7 +1653,17 @@
       b.title=isProcessing?'Stop':'Send';
     }
     function stopGeneration(){
+      diag('stop pressed');
       if(activeRequest){ try{ activeRequest.abort(); }catch(e){} }
+      // Never leave the panel wedged if the transport ignores the abort.
+      runToken++;
+      activeRequest = null;
+      if(currentThinking && currentThinking.parentNode) currentThinking.parentNode.removeChild(currentThinking);
+      currentThinking = null;
+      streamPreviewReset();
+      isProcessing = false;
+      updateSendBtn();
+      displayError('Stopped');
     }
     function clearConversation(){
       messages.length = 0;
