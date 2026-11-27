@@ -1380,16 +1380,27 @@
       return inner;
     }
 
+    // The WebView used by the app never settles a fetch that is stuck before the
+    // response headers (abort() included), so the deadline cannot rely on the
+    // fetch rejecting: race it instead and let the orphaned request die.
+    function raceTimeout(promise, ms, message) {
+      var timer;
+      var timeout = new Promise(function (_, reject) {
+        timer = setTimeout(function () { reject(new Error(message)); }, ms);
+      });
+      return Promise.race([promise, timeout]).then(function (v) {
+        clearTimeout(timer);
+        return v;
+      }, function (e) {
+        clearTimeout(timer);
+        throw e;
+      });
+    }
+
     async function viaFetch(body, signal, deadlineMs) {
       var inner = roundController(signal);
-      var deadlineHit = false;
-      var timer = setTimeout(function () {
-        deadlineHit = true;
-        diag('no response headers within ' + deadlineMs + 'ms, giving up on fetch');
-        try { inner.abort(); } catch (e) {}
-      }, deadlineMs);
-      try {
-        if (config.stream === false) return await callWithParamFallback(body, inner.signal);
+      var attempt = async function () {
+        if (config.stream === false) return callWithParamFallback(body, inner.signal);
         var streamBody = {};
         for (var k in body) streamBody[k] = body[k];
         streamBody.stream = true;
@@ -1401,13 +1412,14 @@
           if (!(e.status === 400 || e.status === 404 || e.status === 415)) throw e;
         }
         streamPreviewReset();
-        return await callWithParamFallback(body, inner.signal);
+        return callWithParamFallback(body, inner.signal);
+      };
+      try {
+        return await raceTimeout(attempt(), deadlineMs, 'fetch deadline exceeded');
       } catch (e) {
-        // Our own deadline must not be mistaken for the user pressing Stop.
-        if (deadlineHit && !(signal && signal.aborted)) throw new Error('fetch deadline exceeded');
+        try { inner.abort(); } catch (e2) {}
+        diag('fetch gave up after ' + deadlineMs + 'ms: ' + (e && e.message ? e.message : e));
         throw e;
-      } finally {
-        clearTimeout(timer);
       }
     }
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.9.2 — deadline that does not depend on abort
+
+In the app's WebView a fetch stuck before the response headers never settles, not even after `abort()`, so the 1.9.1 deadline never fired its fallback. The direct-fetch attempt is now raced against a timer (`Promise.race`): after 12s the turn abandons it and continues with `PluginAPI.request`. The orphaned request is left to die on its own.
+
 ## 1.9.1 — make the bridge fallback actually run
 
 - The 12s first-response deadline abort was reported as `AbortError`, which the turn treated as a user Stop, so the `PluginAPI.request` fallback never ran. A deadline abort is now an ordinary error and the bridge is tried.
