@@ -1790,8 +1790,15 @@
     // Mirrors manifest.allowedHosts. The host bridge fails closed for any other
     // host, and its error is not actionable on its own.
     var ALLOWED_HOSTS = [
-      'api.anthropic.com', 'api.deepseek.com', 'api.openai.com',
-      'generativelanguage.googleapis.com', 'openrouter.ai', 'localhost', '127.0.0.1'
+      'api.01.ai', 'api.anthropic.com', 'api.cohere.ai', 'api.cerebras.ai',
+      'api.deepinfra.com', 'api.deepseek.com', 'api.fireworks.ai', 'api.groq.com',
+      'api.hunyuan.cloud.tencent.com', 'api.hyperbolic.xyz', 'api.minimax.io',
+      'api.mistral.ai', 'api.moonshot.ai', 'api.openai.com', 'api.perplexity.ai',
+      'api.sambanova.ai', 'api.siliconflow.cn', 'api.together.xyz', 'api.x.ai',
+      'api.z.ai', 'ark.cn-beijing.volces.com', 'dashscope.aliyuncs.com',
+      'generativelanguage.googleapis.com', 'integrate.api.nvidia.com',
+      'open.bigmodel.cn', 'openrouter.ai', 'qianfan.baidubce.com',
+      'router.huggingface.co', 'localhost', '127.0.0.1'
     ];
 
     function endpointHostWarning(url) {
@@ -1801,9 +1808,8 @@
       }
       if (!host) return 'Enter a full URL, e.g. https://api.openai.com/v1';
       if (ALLOWED_HOSTS.indexOf(host) !== -1) return null;
-      return 'The host "' + host + '" is not in this plugin\'s allowedHosts list (' +
-        ALLOWED_HOSTS.join(', ') + '), so the app blocks the request. Add it to allowedHosts ' +
-        'in manifest.json and reinstall the plugin.';
+      return 'The host "' + host + '" is not in this plugin\'s allowedHosts list, so the app ' +
+        'blocks the request. Add it to allowedHosts in manifest.json and reinstall the plugin.';
     }
 
     function chatUrl() {

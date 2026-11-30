@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.3 — hosts for the whole provider list
+
+- **`allowedHosts` went from 7 to 30 entries**, so the popular OpenAI-compatible endpoints work
+  without editing the manifest: API.01, Anthropic, Cohere, Cerebras, DeepInfra, DeepSeek,
+  Fireworks, Groq, Hunyuan, Hyperbolic, MiniMax, Mistral, Moonshot, OpenAI, Perplexity,
+  SambaNova, SiliconFlow, Together, xAI, Z.ai, Volcengine Ark, DashScope, Google Gemini,
+  NVIDIA NIM, BigModel (Zhipu), OpenRouter, Baidu Qianfan, HuggingFace Router, plus
+  `localhost`/`127.0.0.1`.
+- `dataSharing.hosts` mirrors the same list (the installer rejects an allowed host that no
+  destination declares), the panel's host check mirrors the manifest again, and the warning for an
+  unknown host no longer pastes the whole list into the chat.
+- Tests now assert manifest ↔ panel host consistency, that every allowed host is declared in
+  `dataSharing`, and that there are no duplicates.
+
 ## 2.1.2 — the model list is a real list
 
 - **The model picker no longer uses `<datalist>`.** Its popup is painted by the WebView rather

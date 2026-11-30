@@ -500,6 +500,15 @@ function sseResponse(chunks) {
   eq('panel div tags balanced', (panelHtml.match(/<div\b/g) || []).length, (panelHtml.match(/<\/div>/g) || []).length);
   ok('model picker is not a native datalist', html.indexOf('<datalist id=') === -1 && html.indexOf('list="cfg-model-options"') === -1);
   ok('model dropdown elements exist', html.indexOf('id="cfg-model-list"') !== -1 && html.indexOf('id="cfg-model-toggle"') !== -1);
+  // ---------- manifest ----------
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  const hosts = manifest.allowedHosts || [];
+  ok('allowedHosts covers the provider list', hosts.length >= 30, hosts.length);
+  const declaredHosts = new Set();
+  (manifest.dataSharing || []).forEach((d) => (d.hosts || []).forEach((h) => declaredHosts.add(h)));
+  eq('every allowed host is declared in dataSharing', hosts.filter((h) => !declaredHosts.has(h)), []);
+  eq('panel host list mirrors the manifest', hosts.filter((h) => html.indexOf("'" + h + "'") === -1), []);
+  ok('no duplicate hosts', hosts.length === new Set(hosts).size);
 
   console.log('PASS ' + pass + ' / FAIL ' + fails.length);
   fails.forEach((f) => console.log('  ✗ ' + f));

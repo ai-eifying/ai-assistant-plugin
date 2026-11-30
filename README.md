@@ -104,6 +104,11 @@ The plugin uses the current plugin API (`docs/plugin-development.md`, `types.ts`
   bearer token; Anthropic posts to `/messages` with `x-api-key` + `anthropic-version` and blocks for
   tool use/results; Gemini posts to `/models/<model>:generateContent` with the key in the query string
   and `functionCall`/`functionResponse` parts. The panel builds the body, `plugin.js` adds the key.
+- **30 hosts are pre-allowed** (OpenAI, DeepSeek, OpenRouter, Groq, Mistral, Moonshot, SiliconFlow,
+  DashScope, Volcengine Ark, Z.ai, MiniMax, Cohere, Together, Fireworks, Perplexity, xAI,
+  Cerebras, DeepInfra, SambaNova, HuggingFace Router, NVIDIA NIM, BigModel, Qianfan, Gemini,
+  Anthropic, …). Anything else needs its host in `allowedHosts` **and** in `dataSharing.hosts`;
+  the installer rejects a host that no data destination declares.
 - **Custom endpoints must be declared.** A base URL whose host is not in
   `allowedHosts` cannot be reached through the host bridge; the plugin says so in Settings
   and refuses the turn instead of failing with an opaque error. Add the host to
