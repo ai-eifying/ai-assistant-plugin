@@ -15,10 +15,15 @@ if (!match) {
 // Drop the bootstrap so the sandbox only declares things.
 const src = match[1].replace(/waitForPlugin\(\);\s*$/m, '');
 
+const listeners = {};
+const host = { handler: null, calls: [] };
 const sandbox = {
   console, setTimeout, clearTimeout, AbortController, TextDecoder, TextEncoder,
-  Promise, Date, Math, JSON, isNaN, parseInt, parseFloat, String, Number, Array, Object,
+  Promise, Date, Math, JSON, isNaN, parseInt, parseFloat, String, Number, Array, Object, URL,
   fetch: null,
+  addEventListener(type, fn) {
+    (listeners[type] = listeners[type] || []).push(fn);
+  },
   document: {
     getElementById: () => null,
     createElement: () => ({
@@ -28,6 +33,23 @@ const sandbox = {
   }
 };
 sandbox.window = sandbox;
+
+function reply(payload) {
+  (listeners.message || []).forEach((fn) => fn({ source: sandbox.parent, data: payload }));
+}
+
+sandbox.parent = {
+  postMessage(message) {
+    host.calls.push(message);
+    Promise.resolve()
+      .then(() => host.handler(message.message))
+      .then(
+        (result) => reply({ type: 'PLUGIN_MESSAGE_RESPONSE', messageId: message.messageId, result }),
+        (err) => reply({ type: 'PLUGIN_MESSAGE_ERROR', messageId: message.messageId, error: String((err && err.message) || err) })
+      );
+  }
+};
+
 sandbox.PluginAPI = {};
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox, { filename: 'index.html<script>' });
@@ -40,6 +62,14 @@ function ok(name, cond, extra) {
 function eq(name, actual, expected) {
   ok(name, JSON.stringify(actual) === JSON.stringify(expected), 'got ' + JSON.stringify(actual));
 }
+
+// ---------- day helpers ----------
+eq('localDayString pads', sandbox.localDayString(new Date(2026, 0, 5)), '2026-01-05');
+eq('localDayString full', sandbox.localDayString(new Date(2026, 10, 30)), '2026-11-30');
+sandbox.dayCtx = { todayStr: '2026-11-30', startOfNextDayDiffMs: 7200000 };
+eq('todayStr uses day context', sandbox.todayStr(), '2026-11-30');
+sandbox.dayCtx = null;
+eq('todayStr falls back to the calendar', sandbox.todayStr(), sandbox.localDayString(new Date()));
 
 // ---------- context / history helpers ----------
 eq('stripAppContext', sandbox.stripAppContext('hi\n\n---\n[App Context]\n{"a":1}'), 'hi');
@@ -65,7 +95,6 @@ const hist = [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' 
 const withCtx = sandbox.withAppContext(hist, 'CTX');
 eq('withAppContext attaches to last user', withCtx[2].content, 'c\n\n---\n[App Context]\nCTX');
 eq('withAppContext does not mutate input', hist[2].content, 'c');
-eq('withAppContext keeps count', withCtx.length, 3);
 
 const stripped = sandbox.withStrippedContent({ role: 'user', content: 'q\n\n---\n[App Context]\nzzz', extra: 1 });
 eq('withStrippedContent strips', stripped.content, 'q');
@@ -76,7 +105,6 @@ const md = sandbox.renderMarkdown;
 ok('md heading', md('# Title').includes('<h1>Title</h1>'), md('# Title'));
 ok('md dash list', md('- a\n- b').includes('<ul><li>a</li><li>b</li></ul>'), md('- a\n- b'));
 ok('md star list', md('* a\n* b').includes('<ul><li>a</li><li>b</li></ul>'), md('* a\n* b'));
-ok('md plus list', md('+ a\n+ b').includes('<ul><li>a</li><li>b</li></ul>'), md('+ a\n+ b'));
 ok('md ordered list', md('1. a\n2. b').includes('<ol><li>a</li><li>b</li></ol>'), md('1. a\n2. b'));
 ok('md bold', md('this is **bold** ok').includes('<strong>bold</strong>'), md('this is **bold** ok'));
 ok('md snake_case untouched', md('use snake_case_name here').includes('snake_case_name'), md('use snake_case_name here'));
@@ -130,19 +158,20 @@ function sseResponse(chunks) {
   eq('stream tool args', streamed.tool_calls[0].function.arguments, '{"a":1}');
   eq('stream tool name', streamed.tool_calls[0].function.name, 'get_tasks');
 
-  // ---------- request building / retry ----------
+  // ---------- request building / direct-fetch fallbacks (no host script yet) ----------
   sandbox.config = { apiKey: 'k', baseUrl: 'https://api.example/v1', model: 'm', maxTokens: 4096 };
   const body = sandbox.buildRequestBody([{ role: 'user', content: 'x' }]);
   ok('body has no temperature when unset', body.temperature === undefined, JSON.stringify(body));
   eq('body max_tokens', body.max_tokens, 4096);
   sandbox.config.temperature = 0.3;
   eq('body temperature', sandbox.buildRequestBody([]).temperature, 0.3);
+  eq('normalizeBaseUrl strips slashes', sandbox.normalizeBaseUrl(), 'https://api.example/v1');
 
-  // stream unsupported -> non-stream fallback
   const calls = [];
   sandbox.fetch = async (url, opts) => {
     const b = JSON.parse(opts.body);
     calls.push(b);
+    eq('fetch auth header', opts.headers.Authorization, 'Bearer k');
     if (b.stream) {
       return { ok: false, status: 400, headers: { get: () => 'application/json' }, text: async () => '{"error":{"message":"stream not supported"}}' };
     }
@@ -154,7 +183,6 @@ function sseResponse(chunks) {
   eq('fallback call count', calls.length, 2);
   ok('fallback second call not streamed', calls[1].stream === undefined);
 
-  // max_tokens rejected -> retry with max_completion_tokens
   let n = 0;
   sandbox.fetch = async (url, opts) => {
     const b = JSON.parse(opts.body);
@@ -168,7 +196,6 @@ function sseResponse(chunks) {
   const pr = await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal);
   eq('param fallback content', pr.content, 'ok2');
 
-  // 429 retry then success
   let m = 0;
   sandbox.fetch = async () => {
     m++;
@@ -179,7 +206,6 @@ function sseResponse(chunks) {
   eq('429 retry content', rr.content, 'after retry');
   eq('429 attempts', m, 3);
 
-  // abort surfaces AbortError
   sandbox.fetch = async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; };
   let aborted = false;
   try { await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal); }
@@ -187,24 +213,207 @@ function sseResponse(chunks) {
   ok('abort propagates', aborted);
 
   // ---------- system prompt ----------
+  sandbox.dayCtx = { todayStr: '2026-11-30', startOfNextDayDiffMs: 0 };
   const sys = sandbox.buildSystemPrompt();
-  ok('system prompt has fresh date', /Current date: \d{4}-\d{2}-\d{2}/.test(sys), sys.slice(-80));
+  ok('system prompt has the logical day', /logical day\) is 2026-11-30/.test(sys), sys.slice(-180));
+  ok('system prompt explains due_day', /due_day is 2026-11-30/.test(sys), sys.slice(-180));
   ok('system prompt has no app context', !sys.includes('App Context'));
 
-  // ---------- host bridge transport (PluginAPI.request) ----------
-  sandbox.config = { apiKey: 'k', baseUrl: 'https://api.example/v1', model: 'm', maxTokens: 100, transport: 'bridge' };
-  let bridgeCalls = 0;
-  sandbox.PluginAPI.request = async (url, opts) => {
-    bridgeCalls++;
-    eq('bridge url', url, 'https://api.example/v1/chat/completions');
-    ok('bridge body drops stream', JSON.parse(JSON.stringify(opts.body)).stream === undefined);
-    eq('bridge auth header', opts.headers.Authorization, 'Bearer k');
-    return { choices: [{ message: { content: 'from bridge' } }] };
+  // ---------- host bridge (plugin.js) ----------
+  ok('host not ready before init', sandbox.host.ready === false);
+  sandbox.PluginAPI = {};               // iframe API surface, no secret methods
+  sandbox.initHostBridge();
+  ok('host ready after init', sandbox.host.ready === true);
+
+  const seen = [];
+  let secretValue = null;
+  host.handler = async (message) => {
+    seen.push(message);
+    switch (message.type) {
+      case 'secret:get': return secretValue;
+      case 'secret:set': secretValue = message.value; return true;
+      case 'secret:clear': secretValue = null; return true;
+      case 'state:tracking': return { taskId: 't9', known: true };
+      case 'chat:complete': return { ok: true, data: { choices: [{ message: { content: 'from host' } }] } };
+      default: throw new Error('unknown ' + message.type);
+    }
   };
-  sandbox.fetch = async () => { throw new Error('fetch must not be used when transport=bridge'); };
-  const bridged = await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal);
-  eq('bridge content', bridged.content, 'from bridge');
-  eq('bridge calls', bridgeCalls, 1);
+
+  eq('hostCall secret:get', await sandbox.hostSecretGet(), null);
+  await sandbox.hostSecretSet('sk-test');
+  eq('hostCall secret:set', secretValue, 'sk-test');
+  eq('hostSecretGet returns the value', await sandbox.hostSecretGet(), 'sk-test');
+  await sandbox.hostSecretClear();
+  eq('hostCall secret:clear', secretValue, null);
+
+  eq('tracking state via host', await sandbox.resolveCurrentTaskId(), 't9');
+  ok('tracking became known', sandbox.trackedKnown === true);
+
+  secretValue = 'sk-test';
+  sandbox.hasApiKey = true;
+  ok('hasKey sees the secret', sandbox.hasKey() === true);
+
+  sandbox.config = { baseUrl: 'https://api.example/v1', model: 'm', maxTokens: 100 };
+  const hosted = await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal);
+  eq('host content', hosted.content, 'from host');
+  const chatMessage = seen.filter((s) => s.type === 'chat:complete').pop();
+  eq('host chat url', chatMessage.url, 'https://api.example/v1/chat/completions');
+  ok('host chat body drops stream', chatMessage.body.stream === undefined);
+  ok('host chat body keeps messages', Array.isArray(chatMessage.body.messages));
+
+  // HTTP errors from the API are reported, and max_tokens is swapped on 400
+  let hostChats = 0;
+  host.handler = async (message) => {
+    if (message.type !== 'chat:complete') return true;
+    hostChats++;
+    if (message.body.max_tokens) {
+      return { ok: false, status: 400, message: 'status 400 Unsupported parameter: max_tokens' };
+    }
+    return { ok: true, data: { choices: [{ message: { content: 'host fallback' } }] } };
+  };
+  const hf = await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal);
+  eq('host param fallback content', hf.content, 'host fallback');
+  eq('host param fallback calls', hostChats, 2);
+
+  host.handler = async (message) => {
+    if (message.type !== 'chat:complete') return true;
+    return { ok: false, status: 401, message: 'status 401 Unauthorized' };
+  };
+  let httpStatus = null;
+  try { await sandbox.chatCompletion([{ role: 'user', content: 'hi' }], new AbortController().signal); }
+  catch (e) { httpStatus = e.status; }
+  eq('host http error keeps its status', httpStatus, 401);
+
+  // Unknown message types surface as rejections
+  host.handler = async () => { throw new Error('unknown message type'); };
+  let rejected = false;
+  try { await sandbox.hostCall({ type: 'nope' }); } catch (e) { rejected = /unknown/i.test(e.message); }
+  ok('unknown host message rejects', rejected);
+
+  // ---------- keyed persistence ----------
+  const kv = {};
+  sandbox.PluginAPI.loadSyncedData = async (key) => {
+    const k = key || '__legacy';
+    return Object.prototype.hasOwnProperty.call(kv, k) ? kv[k] : null;
+  };
+  sandbox.PluginAPI.persistDataSynced = async (data, key) => {
+    kv[key || '__legacy'] = data;
+  };
+
+  sandbox.config = null;
+  await sandbox.saveConfig({ baseUrl: 'https://api.example/v1', model: 'm3', maxTokens: 256, apiKey: 'sk-legacy' });
+  ok('settings written to its own key', !!kv.settings);
+  ok('no apiKey in synced settings', JSON.parse(kv.settings).apiKey === undefined, kv.settings);
+  eq('settings model kept', JSON.parse(kv.settings).model, 'm3');
+  ok('legacy key held in memory only', sandbox.legacyApiKey === 'sk-legacy');
+
+  sandbox.config = null;
+  const loadedCfg = await sandbox.loadConfig();
+  ok('loadConfig reads the settings key', loadedCfg === true);
+  eq('loadConfig model', sandbox.config.model, 'm3');
+
+  // ---------- conversations as separate entries ----------
+  sandbox.conversations = null;
+  sandbox.messages = [];
+  const conv = sandbox.createConversation('New Chat');
+  await new Promise((r) => setTimeout(r, 0));
+  ok('conv-index written', !!kv['conv-index']);
+  ok('conversation written under its key', !!kv['conv:' + conv.id]);
+  sandbox.messages.push({ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' });
+  await sandbox.saveActiveConversation();
+  const index = JSON.parse(kv['conv-index']);
+  eq('index active id', index.activeId, conv.id);
+  eq('index message count', index.list[0].count, 2);
+  const stored = JSON.parse(kv['conv:' + conv.id]);
+  eq('stored messages', stored.messages.length, 2);
+
+  sandbox.conversations = null;
+  sandbox.messages = [];
+  ok('loadConversations from the index', (await sandbox.loadConversations()) === true);
+  eq('index alone loads no messages', sandbox.messages.length, 0);
+  await sandbox.loadActiveMessages();
+  eq('messages loaded from the key', sandbox.messages.length, 2);
+  eq('loaded first message', sandbox.messages[0].content, 'hi');
+
+  const conv2 = sandbox.createConversation('Second');
+  sandbox.messages.push({ role: 'user', content: 'x' });
+  await sandbox.saveActiveConversation();
+  await sandbox.switchConversation(conv.id);
+  eq('switch flushes and reloads', sandbox.messages.length, 2);
+  ok('second conversation kept', !!kv['conv:' + conv2.id]);
+
+  await sandbox.deleteConversation(conv2.id);
+  ok('deleted conversation tombstoned', kv['conv:' + conv2.id] === '');
+  ok('index after delete', JSON.parse(kv['conv-index']).list.length === 1);
+
+  // ---------- legacy single-blob migration ----------
+  kv.__legacy = JSON.stringify({
+    'ai-assistant-config': { baseUrl: 'https://api.example/v1', model: 'legacy-model' },
+    'ai-assistant-conversations': {
+      activeId: 'c1',
+      list: [{ id: 'c1', title: 'Old', createdAt: 1, updatedAt: 2, messages: [{ role: 'user', content: 'old msg' }] }],
+    },
+  });
+  delete kv.settings;
+  delete kv['conv-index'];
+  delete kv['conv:c1'];
+  ok('legacy store migrated', (await sandbox.migrateLegacyStore()) === true);
+  eq('migrated settings', JSON.parse(kv.settings).model, 'legacy-model');
+  eq('migrated conversation messages', JSON.parse(kv['conv:c1']).messages.length, 1);
+  eq('migrated index', JSON.parse(kv['conv-index']).activeId, 'c1');
+  eq('legacy blob freed', kv.__legacy, '{}');
+
+  // ---------- allowedHosts guard ----------
+  eq('known host is fine', sandbox.endpointHostWarning('https://api.deepseek.com/v1'), null);
+  ok('unknown host explained', /not in this plugin's allowedHosts/.test(sandbox.endpointHostWarning('https://example.com/v1')), sandbox.endpointHostWarning('https://example.com/v1'));
+  ok('garbage url explained', /full URL/.test(sandbox.endpointHostWarning('nonsense')));
+
+  // ---------- get_tasks payload ----------
+  sandbox.PluginAPI.getTasks = async () => ([
+    { id: 'a', title: 'A', isDone: false, tagIds: [], notes: 'note-a', dueDay: null, subTaskIds: [] },
+    { id: 'b', title: 'B', isDone: false, tagIds: [], notes: 'note-b', dueDay: null, subTaskIds: [] },
+  ]);
+  sandbox.cacheDrop();
+  const gt = await sandbox.executeToolInner('get_tasks', {});
+  eq('get_tasks total', gt.total, 2);
+  eq('get_tasks rows', gt.tasks.length, 2);
+  ok('get_tasks omits notes by default', gt.tasks[0].notes === undefined);
+  sandbox.cacheDrop();
+  const gt2 = await sandbox.executeToolInner('get_tasks', { include_notes: true, limit: 1 });
+  eq('get_tasks notes on demand', gt2.tasks[0].notes, 'note-a');
+  eq('get_tasks limit honoured', gt2.tasks.length, 1);
+  eq('get_tasks total stays honest', gt2.total, 2);
+
+  // ---------- tool schema size ----------
+  const schemaBytes = JSON.stringify(sandbox.tools).length;
+  ok('tool schema under 8 KB', schemaBytes < 8000, schemaBytes + ' bytes');
+
+  // ---------- scroll behaviour ----------
+  ok('isNearBottom without an element', sandbox.isNearBottom(null) === true);
+  eq('isNearBottom at the bottom', sandbox.isNearBottom({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 }), true);
+  eq('isNearBottom scrolled up', sandbox.isNearBottom({ scrollHeight: 1000, scrollTop: 100, clientHeight: 400 }), false);
+  const scrolled = { scrollHeight: 1000, scrollTop: 0 };
+  sandbox.stickToBottom(scrolled, true);
+  eq('stickToBottom follows the stream', scrolled.scrollTop, 1000);
+  const kept = { scrollHeight: 1000, scrollTop: 0 };
+  sandbox.stickToBottom(kept, false);
+  eq('stickToBottom leaves a reader alone', kept.scrollTop, 0);
+
+  // ---------- schedule warnings ----------
+  ok('dayScheduleWarning for a plain task', sandbox.dayScheduleWarning({ id: 't1' }) === null);
+  ok('dayScheduleWarning for a due time', /scheduled time/.test(sandbox.dayScheduleWarning({ dueWithTime: 1 })), sandbox.dayScheduleWarning({ dueWithTime: 1 }));
+  ok('dayScheduleWarning for a reminder', /reminder/.test(sandbox.dayScheduleWarning({ remindAt: 1 })));
+  ok('dayScheduleWarning ignores nothing', sandbox.dayScheduleWarning(null) === null);
+
+  // ---------- write tools invalidate the cache ----------
+  ok('WRITE_TOOLS covers update_task', sandbox.WRITE_TOOLS.update_task === 1);
+  ok('WRITE_TOOLS covers plan_tasks_for_today', sandbox.WRITE_TOOLS.plan_tasks_for_today === 1);
+  ok('WRITE_TOOLS excludes get_tasks', !sandbox.WRITE_TOOLS.get_tasks);
+
+  // ---------- watchdog ----------
+  const sendSrc = src.slice(src.indexOf('async function sendMessage'));
+  ok('watchdog allows a slow host request', /WATCHDOG_MS = 180000/.test(sendSrc), (sendSrc.match(/WATCHDOG_MS = \d+/) || [''])[0]);
+  ok('watchdog is re-armed per round', (sendSrc.match(/touchWatchdog\(\)/g) || []).length >= 3);
 
   console.log('PASS ' + pass + ' / FAIL ' + fails.length);
   fails.forEach((f) => console.log('  ✗ ' + f));

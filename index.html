@@ -193,6 +193,12 @@
     .btn-cancel { background: var(--chat-bg); color: var(--chat-text); border: 1px solid var(--chat-border) !important; }
     .btn-save { background: var(--chat-primary); color: #fff; }
     .model-info { font-size: 11px; color: var(--chat-text-muted); margin-top: 2px; }
+    .link-btn {
+      margin-top: 6px; background: none; border: none; padding: 0;
+      color: var(--chat-primary); font-size: 11px; cursor: pointer; text-align: left;
+    }
+    .link-btn:hover { text-decoration: underline; }
+    .link-btn.hidden { display: none; }
 
     /* Conversation selector */
     .conv-selector {
@@ -291,7 +297,9 @@
       <h3>⚙️ AI Assistant Settings</h3>
       <div class="settings-field">
         <label>API Key *</label>
-        <input type="password" id="cfg-apiKey" placeholder="sk-..." />
+        <input type="password" id="cfg-apiKey" placeholder="sk-..." autocomplete="off" />
+        <div class="model-info" id="cfg-apiKey-hint">Kept in this device's secret storage — never synced, exported or backed up.</div>
+        <button type="button" id="cfg-key-remove" class="link-btn hidden">Remove the saved key</button>
       </div>
       <div class="settings-field">
         <label>Base URL</label>
@@ -320,9 +328,9 @@
       <div class="settings-field">
         <label class="settings-inline">
           <input type="checkbox" id="cfg-prefer-fetch" />
-          <span>Try direct network first (needed for streaming)</span>
+          <span>Stream answers (direct network)</span>
         </label>
-        <div class="model-info">Off by default: the app's Android WebView stalls direct requests. Turning it on costs ~12s per request when direct access does not work.</div>
+        <div class="model-info">Off by default: requests go through the host HTTP bridge, which returns the whole answer. Streaming needs a direct request from this view; on Android the app's WebView can stall those, so the plugin falls back to the bridge after ~12s.</div>
       </div>
       <div class="settings-field">
         <label class="settings-inline">
@@ -342,6 +350,10 @@
 
   <script>
     // ==================== STATE ====================
+    var SETTINGS_KEY = 'settings';
+    var CONV_INDEX_KEY = 'conv-index';
+    var CONV_PREFIX = 'conv:';
+    // Legacy (<= 2.0.2) single-blob layout, read once for the migration.
     var CONFIG_KEY = 'ai-assistant-config';
     var CONVERSATIONS_KEY = 'ai-assistant-conversations';
     var OLD_CONV_KEY = 'ai-assistant-conversation';
@@ -351,6 +363,13 @@
     var conversations = null;  // { activeId, list: [{id,title,createdAt,updatedAt,messages}] }
     var messages = [];          // live reference to active conversation's messages
     var isProcessing = false;
+    var hasApiKey = false;          // the API key lives in host-side secret storage
+    var legacyApiKey = '';          // only while migrating a key out of synced data
+    var fetchKey = '';              // cached secret, used by the opt-in streaming path
+    var dayCtx = null;              // { todayStr, startOfNextDayDiffMs } from getDayContext()
+    var trackedTaskId = null;       // tracked task id, from currentTaskChange
+    var trackedKnown = false;       // the host reported a tracking state at least once
+    var host = { ready: false };    // message bridge to plugin.js
     var currentTaskId = null;
     var currentTaskKnown = false;   // true once the host reported an explicit timer state
     var activeRequest = null;       // AbortController of the in-flight request
@@ -362,17 +381,119 @@
     var READ_CACHE_MS = 2000;       // short read cache to avoid repeated PluginAPI round-trips
     var MAX_CONTEXT_CHARS = 48000;  // character budget for the history sent to the model
 
+    // ==================== HOST BRIDGE (plugin.js) ====================
+    // plugin.js owns the API key and the network call. The iframe reaches it with
+    // a plain PLUGIN_MESSAGE round-trip — that path is not bound by the iframe
+    // bridge's 30 s API-call timeout, which a chat completion easily exceeds.
+    var MSG_TIMEOUT_MS = 180000;
+    var msgSeq = 0;
+    var msgPending = {};
+
+    function initHostBridge() {
+      window.addEventListener('message', function (event) {
+        if (event.source !== window.parent) return;
+        var data = event.data || {};
+        if (!data.messageId || !msgPending[data.messageId]) return;
+        if (data.type !== 'PLUGIN_MESSAGE_RESPONSE' && data.type !== 'PLUGIN_MESSAGE_ERROR') return;
+        var entry = msgPending[data.messageId];
+        delete msgPending[data.messageId];
+        clearTimeout(entry.timer);
+        if (data.type === 'PLUGIN_MESSAGE_ERROR') entry.reject(new Error(data.error || 'The plugin host script did not answer.'));
+        else entry.resolve(data.result);
+      });
+      host.ready = true;
+    }
+
+    function hostCall(message, timeoutMs) {
+      return new Promise(function (resolve, reject) {
+        if (!host.ready) { reject(new Error('The plugin host script is unavailable.')); return; }
+        var id = 'ai-' + Date.now().toString(36) + '-' + (++msgSeq);
+        var timer = setTimeout(function () {
+          if (!msgPending[id]) return;
+          delete msgPending[id];
+          reject(new Error('The plugin host script did not answer in time.'));
+        }, timeoutMs || MSG_TIMEOUT_MS);
+        msgPending[id] = { resolve: resolve, reject: reject, timer: timer };
+        window.parent.postMessage({ type: 'PLUGIN_MESSAGE', messageId: id, message: message }, '*');
+      });
+    }
+
+    async function hostSecretGet() {
+      try {
+        var value = await hostCall({ type: 'secret:get' }, 15000);
+        return typeof value === 'string' && value ? value : null;
+      } catch (e) { return null; }
+    }
+
+    async function hostSecretSet(value) {
+      await hostCall({ type: 'secret:set', value: value }, 15000);
+    }
+
+    async function hostSecretClear() {
+      await hostCall({ type: 'secret:clear' }, 15000);
+    }
+
+    async function reconcileApiKey() {
+      var stored = await hostSecretGet();
+      if (stored) {
+        hasApiKey = true;
+        legacyApiKey = '';
+        if (config && config.apiKey) await persistConfig(stripSecret(config));
+        return true;
+      }
+      // Migrate a key that older versions kept in synced data: it would otherwise
+      // stay in exports and backups forever.
+      if (config && config.apiKey) {
+        try {
+          await hostSecretSet(config.apiKey);
+          hasApiKey = true;
+          legacyApiKey = '';
+          await persistConfig(stripSecret(config));
+          return true;
+        } catch (e) {
+          // No host script (or no secret storage): keep the legacy key working.
+          legacyApiKey = config.apiKey;
+          hasApiKey = false;
+          return false;
+        }
+      }
+      hasApiKey = false;
+      return false;
+    }
+
+    function stripSecret(cfg) {
+      var out = {};
+      for (var k in cfg) if (k !== 'apiKey') out[k] = cfg[k];
+      return out;
+    }
+
+    function hasKey() {
+      return hasApiKey || !!legacyApiKey || !!(config && config.apiKey);
+    }
+
+    async function keyForDirectFetch() {
+      if (fetchKey) return fetchKey;
+      if (hasApiKey) fetchKey = (await hostSecretGet()) || '';
+      if (!fetchKey) fetchKey = legacyApiKey || (config && config.apiKey) || '';
+      return fetchKey;
+    }
+
     // ==================== CONFIG PERSISTENCE ====================
     async function loadConfig() {
       try {
-        var raw = await PluginAPI.loadSyncedData();
+        var raw = await PluginAPI.loadSyncedData(SETTINGS_KEY);
         if (raw) {
-          var parsed = JSON.parse(raw);
-          if (parsed && parsed[CONFIG_KEY]) {
-            config = parsed[CONFIG_KEY];
-            return true;
+          config = JSON.parse(raw);
+        } else {
+          // Fall back to the old single-blob entry if the migration has not run.
+          var legacy = await PluginAPI.loadSyncedData();
+          if (legacy) {
+            var parsed = JSON.parse(legacy);
+            if (parsed && parsed[CONFIG_KEY]) config = parsed[CONFIG_KEY];
           }
         }
+        if (config && config.apiKey) legacyApiKey = config.apiKey;
+        return !!config;
       } catch (e) {
         console.error('[AI] loadConfig error:', e);
       }
@@ -380,59 +501,118 @@
       return false;
     }
 
-    async function saveConfig(cfg) {
+    async function persistConfig(cfg) {
       config = cfg;
       try {
-        var raw = await PluginAPI.loadSyncedData();
-        var data = {};
-        if (raw) { try { data = JSON.parse(raw); } catch(e) {} }
-        data[CONFIG_KEY] = cfg;
-        await PluginAPI.persistDataSynced(JSON.stringify(data));
+        await PluginAPI.persistDataSynced(JSON.stringify(cfg), SETTINGS_KEY);
         updateModelBadge();
       } catch (e) {
         console.error('[AI] saveConfig error:', e);
       }
     }
 
+    async function saveConfig(cfg) {
+      if (cfg && cfg.apiKey) legacyApiKey = cfg.apiKey;
+      return persistConfig(stripSecret(cfg));
+    }
+
     // ==================== CONVERSATION PERSISTENCE ====================
+    // Layout in the synced store (one entry per conversation, so a turn writes
+    // one conversation instead of the whole plugin blob):
+    //   settings    -> the non-secret config
+    //   conv-index  -> { activeId, list: [{id,title,createdAt,updatedAt,count}] }
+    //   conv:<id>   -> { id, title, createdAt, updatedAt, messages: [...] }
+    function convKey(id) { return CONV_PREFIX + id; }
+
+    function indexSnapshot() {
+      var list = [];
+      for (var i = 0; i < conversations.list.length; i++) {
+        var c = conversations.list[i];
+        var isActive = c.id === conversations.activeId;
+        list.push({
+          id: c.id,
+          title: c.title,
+          createdAt: c.createdAt,
+          updatedAt: c.updatedAt,
+          count: isActive ? messages.length : (c.count || 0),
+        });
+      }
+      return { activeId: conversations.activeId, list: list };
+    }
+
+    async function saveIndex() {
+      if (!conversations) return;
+      try {
+        await PluginAPI.persistDataSynced(JSON.stringify(indexSnapshot()), CONV_INDEX_KEY);
+      } catch (e) { console.warn('[AI] saveIndex error:', e); }
+    }
+
+    async function saveActiveConversation() {
+      if (!conversations) return;
+      var active = getActiveConv();
+      if (!active) return;
+      active.messages = pruneMessages(messages, MAX_MESSAGES);
+      active.updatedAt = Date.now();
+      active.count = active.messages.length;
+      try {
+        await PluginAPI.persistDataSynced(JSON.stringify(active), convKey(active.id));
+      } catch (e) { console.warn('[AI] saveConversation error:', e); }
+      await saveIndex();
+    }
+
     async function loadConversations() {
       try {
-        var raw = await PluginAPI.loadSyncedData();
-        if (raw) {
-          var parsed = JSON.parse(raw);
-          if (parsed && parsed[CONVERSATIONS_KEY]) {
-            conversations = parsed[CONVERSATIONS_KEY];
-            var active = getActiveConv();
-            messages = active ? active.messages : [];
-            return true;
-          }
+        var raw = await PluginAPI.loadSyncedData(CONV_INDEX_KEY);
+        if (!raw) { conversations = null; messages = []; return false; }
+        var index = JSON.parse(raw);
+        if (!index || !index.list || !index.list.length) { conversations = null; messages = []; return false; }
+        conversations = { activeId: index.activeId, list: [] };
+        for (var i = 0; i < index.list.length; i++) {
+          var row = index.list[i] || {};
+          if (!row.id) continue;
+          conversations.list.push({
+            id: row.id,
+            title: row.title || 'New Chat',
+            createdAt: row.createdAt || Date.now(),
+            updatedAt: row.updatedAt || Date.now(),
+            count: row.count || 0,
+            messages: [],
+            loaded: false,
+          });
         }
+        if (!conversations.list.length) { conversations = null; messages = []; return false; }
+        if (!getActiveConv()) conversations.activeId = conversations.list[0].id;
+        return true;
       } catch (e) { console.error('[AI] loadConversations error:', e); }
       conversations = null;
       messages = [];
       return false;
     }
 
-    async function saveConversations() {
-      if (!conversations) return;
-      // Sync messages back to active conversation
+    async function loadActiveMessages() {
       var active = getActiveConv();
-      if (active) {
-        active.messages = pruneMessages(messages, MAX_MESSAGES);
-        active.updatedAt = Date.now();
-      }
+      if (!active) { messages = []; return false; }
+      if (active.loaded) { messages = active.messages; return true; }
       try {
-        var raw = await PluginAPI.loadSyncedData();
-        var data = {};
-        if (raw) { try { data = JSON.parse(raw); } catch(e) {} }
-        data[CONVERSATIONS_KEY] = conversations;
-        await PluginAPI.persistDataSynced(JSON.stringify(data));
-      } catch (e) { console.warn('[AI] saveConversations error:', e); }
+        var raw = await PluginAPI.loadSyncedData(convKey(active.id));
+        var conv = raw ? JSON.parse(raw) : null;
+        active.messages = pruneMessages((conv && conv.messages) || [], MAX_MESSAGES);
+      } catch (e) {
+        console.warn('[AI] loadActiveMessages error:', e);
+        active.messages = [];
+      }
+      active.loaded = true;
+      messages = active.messages;
+      return true;
     }
 
     function scheduleSaveConversations(delay) {
       if (saveTimer) return;
       saveTimer = setTimeout(function () { saveTimer = null; saveConversations(); }, delay || 400);
+    }
+
+    function saveConversations() {
+      return saveActiveConversation();
     }
 
     function stripAppContext(text) {
@@ -517,21 +697,6 @@
       for (var i = 0; i < keys.length; i++) { readCache[keys[i]].v = null; readCache[keys[i]].at = 0; }
     }
 
-    // Any write through PluginAPI invalidates the short read cache.
-    function patchPluginWrites() {
-      var names = ['addTask', 'updateTask', 'deleteTask', 'addProject', 'updateProject',
-        'addTag', 'updateTag', 'batchUpdateForProject', 'reorderTasks'];
-      for (var i = 0; i < names.length; i++) {
-        (function (name) {
-          var fn = PluginAPI[name];
-          if (typeof fn !== 'function' || fn.__cachePatched) return;
-          var wrapped = function () { cacheDrop(); return fn.apply(PluginAPI, arguments); };
-          wrapped.__cachePatched = true;
-          PluginAPI[name] = wrapped;
-        })(names[i]);
-      }
-    }
-
     function getActiveConv() {
       if (!conversations || !conversations.list) return null;
       for (var i = 0; i < conversations.list.length; i++) {
@@ -545,43 +710,49 @@
         conversations = { activeId: null, list: [] };
       }
       if (conversations.list.length >= MAX_CONVERSATIONS) {
-        conversations.list.pop(); // Remove oldest
+        var dropped = conversations.list.pop(); // Remove oldest
+        if (dropped) dropConversationData(dropped.id);
       }
       var conv = {
         id: 'conv_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         title: title || 'New Chat',
         createdAt: Date.now(),
         updatedAt: Date.now(),
-        messages: []
+        messages: [],
+        loaded: true,
+        count: 0
       };
       conversations.list.unshift(conv);
       conversations.activeId = conv.id;
       messages = conv.messages;
-      saveConversations();
+      saveActiveConversation();
       return conv;
     }
 
-    function switchConversation(id) {
-      if (!conversations) return;
-      // Verify target exists
-      var found = false;
-      for (var i = 0; i < conversations.list.length; i++) {
-        if (conversations.list[i].id === id) { found = true; break; }
-      }
-      if (!found) return;
-      // Save current messages to active conv
-      var cur = getActiveConv();
-      if (cur) {
-        cur.messages = pruneMessages(messages, MAX_MESSAGES);
-        cur.updatedAt = Date.now();
-      }
-      conversations.activeId = id;
-      var next = getActiveConv();
-      messages = next ? next.messages : [];
-      saveConversations();
+    // There is no API to delete a synced key, so a tombstone empties it instead.
+    function dropConversationData(id) {
+      try {
+        var p = PluginAPI.persistDataSynced('', convKey(id));
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      } catch (e) {}
     }
 
-    function deleteConversation(id) {
+    async function switchConversation(id) {
+      if (!conversations) return false;
+      var target = null;
+      for (var i = 0; i < conversations.list.length; i++) {
+        if (conversations.list[i].id === id) { target = conversations.list[i]; break; }
+      }
+      if (!target) return false;
+      await saveActiveConversation();       // flush the one we leave
+      conversations.activeId = id;
+      messages = [];
+      await loadActiveMessages();
+      await saveIndex();
+      return true;
+    }
+
+    async function deleteConversation(id) {
       if (!conversations) return;
       var idx = -1;
       for (var i = 0; i < conversations.list.length; i++) {
@@ -589,13 +760,17 @@
       }
       if (idx === -1) return;
       conversations.list.splice(idx, 1);
+      dropConversationData(id);
       if (conversations.list.length === 0) {
         createConversation('New Chat');
-      } else if (conversations.activeId === id) {
-        conversations.activeId = conversations.list[0].id;
-        messages = conversations.list[0].messages;
+        return;
       }
-      saveConversations();
+      if (conversations.activeId === id) {
+        conversations.activeId = conversations.list[0].id;
+        conversations.list[0].loaded = false;
+        await loadActiveMessages();
+      }
+      await saveIndex();
     }
 
     function renameConversation(id, title) {
@@ -603,7 +778,7 @@
       for (var i = 0; i < conversations.list.length; i++) {
         if (conversations.list[i].id === id) {
           conversations.list[i].title = title;
-          saveConversations();
+          saveIndex();
           return;
         }
       }
@@ -627,31 +802,76 @@
       }
     }
 
-    async function migrateOldFormat() {
+    // Moves the <= 2.0.2 single-blob store into keyed entries, then frees it.
+    async function migrateLegacyStore() {
       try {
         var raw = await PluginAPI.loadSyncedData();
-        if (!raw) return;
+        if (!raw) return false;
         var data = JSON.parse(raw);
-        // Only migrate if new format doesn't exist and old format does
-        if (!data[CONVERSATIONS_KEY] && data[OLD_CONV_KEY] && data[OLD_CONV_KEY].length > 0) {
-          var oldMessages = data[OLD_CONV_KEY];
-          conversations = {
+        if (!data || typeof data !== 'object') return false;
+        var migrated = false;
+
+        if (data[CONFIG_KEY] && !(await PluginAPI.loadSyncedData(SETTINGS_KEY))) {
+          await PluginAPI.persistDataSynced(JSON.stringify(data[CONFIG_KEY]), SETTINGS_KEY);
+          migrated = true;
+        }
+
+        var legacy = data[CONVERSATIONS_KEY];
+        if (!legacy && data[OLD_CONV_KEY] && data[OLD_CONV_KEY].length) {
+          legacy = {
             activeId: 'conv_migrated',
             list: [{
               id: 'conv_migrated',
               title: 'Previous Chat',
               createdAt: Date.now(),
               updatedAt: Date.now(),
-              messages: pruneMessages(oldMessages, MAX_MESSAGES)
-            }]
+              messages: data[OLD_CONV_KEY],
+            }],
           };
-          messages = conversations.list[0].messages;
-          data[CONVERSATIONS_KEY] = conversations;
-          delete data[OLD_CONV_KEY];
-          await PluginAPI.persistDataSynced(JSON.stringify(data));
-          console.log('[AI] Migrated old conversation format to multi-conversation');
         }
-      } catch (e) { console.warn('[AI] migrateOldFormat error:', e); }
+
+        if (legacy && legacy.list && legacy.list.length && !(await PluginAPI.loadSyncedData(CONV_INDEX_KEY))) {
+          var snap = { activeId: legacy.activeId, list: [] };
+          for (var i = 0; i < legacy.list.length; i++) {
+            var c = legacy.list[i] || {};
+            if (!c.id) continue;
+            var msgs = pruneMessages(c.messages || [], MAX_MESSAGES);
+            var record = {
+              id: c.id,
+              title: c.title || 'New Chat',
+              createdAt: c.createdAt || Date.now(),
+              updatedAt: c.updatedAt || Date.now(),
+              messages: msgs,
+            };
+            await PluginAPI.persistDataSynced(JSON.stringify(record), convKey(record.id));
+            snap.list.push({
+              id: record.id,
+              title: record.title,
+              createdAt: record.createdAt,
+              updatedAt: record.updatedAt,
+              count: msgs.length,
+            });
+          }
+          if (snap.list.length) {
+            var activeFound = false;
+            for (var j = 0; j < snap.list.length; j++) {
+              if (snap.list[j].id === snap.activeId) { activeFound = true; break; }
+            }
+            if (!activeFound) snap.activeId = snap.list[0].id;
+            await PluginAPI.persistDataSynced(JSON.stringify(snap), CONV_INDEX_KEY);
+            migrated = true;
+          }
+        }
+
+        if (migrated) {
+          await PluginAPI.persistDataSynced('{}'); // free the legacy blob
+          console.log('[AI] migrated the legacy plugin store to keyed entries');
+        }
+        return migrated;
+      } catch (e) {
+        console.warn('[AI] migrateLegacyStore error:', e);
+        return false;
+      }
     }
 
     function renderAllMessages() {
@@ -666,11 +886,17 @@
           displayMessage('assistant', m.content);
         }
       }
+      // Opening a conversation should start at the newest message.
+      container.scrollTop = container.scrollHeight;
     }
 
     // ==================== SETTINGS UI ====================
     function openSettings() {
-      document.getElementById('cfg-apiKey').value = (config && config.apiKey) || '';
+      var keyInput = document.getElementById('cfg-apiKey');
+      keyInput.value = '';
+      keyInput.placeholder = hasKey() ? 'Saved on this device — enter a new key to replace it' : 'sk-...';
+      var removeBtn = document.getElementById('cfg-key-remove');
+      if (removeBtn) removeBtn.classList.toggle('hidden', !hasApiKey);
       document.getElementById('cfg-baseUrl').value = (config && config.baseUrl) || 'https://api.openai.com/v1';
       document.getElementById('cfg-model').value = (config && config.model) || 'gpt-4o';
       document.getElementById('cfg-maxTokens').value = (config && config.maxTokens) || 4096;
@@ -686,9 +912,9 @@
       document.getElementById('settings-overlay').classList.add('hidden');
     }
 
-    function doSaveSettings() {
+    async function doSaveSettings() {
+      var typedKey = document.getElementById('cfg-apiKey').value.trim();
       var cfg = {
-        apiKey: document.getElementById('cfg-apiKey').value.trim(),
         baseUrl: document.getElementById('cfg-baseUrl').value.trim() || 'https://api.openai.com/v1',
         model: document.getElementById('cfg-model').value.trim() || 'gpt-4o',
         maxTokens: parseInt(document.getElementById('cfg-maxTokens').value) || 4096,
@@ -699,26 +925,59 @@
       };
       if (isNaN(cfg.temperature)) cfg.temperature = 0.7;
 
-      if (!cfg.apiKey) {
+      if (!typedKey && !hasKey()) {
         alert('API Key is required');
         return;
       }
 
-      saveConfig(cfg);
-      closeSettings();
-
-      // Refresh the view
-      var container = document.getElementById('chat-container');
-      if (messages.length > 0) {
-        // Already have conversation
-      } else {
-        showWelcome();
+      if (typedKey) {
+        try {
+          await hostSecretSet(typedKey);
+          hasApiKey = true;
+          legacyApiKey = '';
+          fetchKey = '';
+        } catch (e) {
+          // No host script: keep the key working, but say where it ends up.
+          cfg.apiKey = typedKey;
+          legacyApiKey = typedKey;
+          hasApiKey = false;
+          alert('Could not reach the secret store (' + (e && e.message ? e.message : e) +
+            '). The key was saved inside the plugin data instead of device-only secret storage.');
+        }
       }
+
+      await saveConfig(cfg);
+      var hostWarn = endpointHostWarning(cfg.baseUrl);
+      if (hostWarn) {
+        // Keep the panel open so the message is readable.
+        var statusEl = document.getElementById('test-status');
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = hostWarn;
+        return;
+      }
+      closeSettings();
+      if (!(messages && messages.length)) showWelcome();
       showSnack('Settings saved!');
+    }
+
+    async function removeSavedKey() {
+      try {
+        await hostSecretClear();
+      } catch (e) {}
+      hasApiKey = false;
+      legacyApiKey = '';
+      fetchKey = '';
+      if (config && config.apiKey) await persistConfig(stripSecret(config));
+      document.getElementById('cfg-apiKey').value = '';
+      document.getElementById('cfg-apiKey').placeholder = 'sk-...';
+      var removeBtn = document.getElementById('cfg-key-remove');
+      if (removeBtn) removeBtn.classList.add('hidden');
+      document.getElementById('test-status').textContent = 'The saved key was removed from this device.';
     }
 
     function updateModelBadge() {
       var badge = document.getElementById('model-badge');
+      if (!badge) return;
       if (config && config.model) {
         badge.textContent = '(' + config.model + ')';
       } else {
@@ -728,26 +987,49 @@
 
     async function testConnection() {
       var statusEl = document.getElementById('test-status');
+      // Test the URL as typed, not the one that is saved.
       var baseUrl = (document.getElementById('cfg-baseUrl').value.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
-      var key = document.getElementById('cfg-apiKey').value.trim();
+      var typed = document.getElementById('cfg-apiKey').value.trim();
       var model = document.getElementById('cfg-model').value.trim() || 'gpt-4o';
-      if (!key) {
+      var hostWarn = endpointHostWarning(baseUrl);
+      if (hostWarn) {
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = hostWarn;
+        return;
+      }
+      if (!typed && !hasKey()) {
         statusEl.style.color = 'var(--chat-warn)';
         statusEl.textContent = 'Enter an API key first';
         return;
       }
       statusEl.style.color = 'var(--chat-text-muted)';
       statusEl.textContent = 'Testing...';
+      var body = {
+        model: model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 1
+      };
       try {
-        var resp = await fetch(baseUrl + '/chat/completions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-          body: JSON.stringify({ model: model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 })
-        });
-        if (!resp.ok) {
-          var body = '';
-          try { body = await resp.text(); } catch (e) {}
-          throw new Error('HTTP ' + resp.status + ' ' + String(body).slice(0, 120));
+        if (host.ready) {
+          var res = await hostCall({
+            type: 'chat:complete',
+            url: baseUrl + '/chat/completions',
+            body: body,
+            timeoutMs: 30000,
+            key: typed || undefined,
+          }, 45000);
+          if (!res || !res.ok) throw new Error((res && res.message) || 'Request failed');
+        } else {
+          var resp = await fetch(baseUrl + '/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (typed || await keyForDirectFetch()) },
+            body: JSON.stringify(body)
+          });
+          if (!resp.ok) {
+            var text = '';
+            try { text = await resp.text(); } catch (e) {}
+            throw new Error('HTTP ' + resp.status + ' ' + String(text).slice(0, 120));
+          }
         }
         statusEl.style.color = 'var(--chat-accent)';
         statusEl.textContent = 'OK - endpoint reachable (' + model + ')';
@@ -758,148 +1040,173 @@
     }
 
     // ==================== TOOL DEFINITIONS (aligned with Super-Productivity-MCP) ====================
+    // Tool schemas. Kept terse on purpose: this array is sent with every request.
     var tools = [
       // ---------- TASKS ----------
-      { type:'function', function:{ name:'create_task', description:'Create a new task in Super Productivity. Tasks without a project go to the Inbox.', parameters:{ type:'object', properties:{
-        title:{type:'string',description:'Task title'},
-        notes:{type:'string',description:'Task notes/description'},
-        project_id:{type:'string',description:'Project ID to assign task to'},
-        parent_id:{type:'string',description:'Parent task ID for creating subtasks'},
-        tag_ids:{type:'array',items:{type:'string'},description:'Tag IDs to assign'},
-        due_day:{type:'string',description:'Due date YYYY-MM-DD'},
-        time_estimate:{type:'number',description:'Time estimate in milliseconds'}
+      { type:'function', function:{ name:'create_task', description:'Create a task. Without a project it goes to the Inbox.', parameters:{ type:'object', properties:{
+        title:{type:'string'},
+        notes:{type:'string'},
+        project_id:{type:'string'},
+        parent_id:{type:'string',description:'Parent task id, to create a subtask'},
+        tag_ids:{type:'array',items:{type:'string'}},
+        due_day:{type:'string',description:'YYYY-MM-DD; today puts it on Today'},
+        time_estimate:{type:'number',description:'Milliseconds'}
       }, required:['title'] }}},
-      { type:'function', function:{ name:'get_tasks', description:'Get tasks with optional filters. By default returns non-done, non-archived tasks.', parameters:{ type:'object', properties:{
-        project_id:{type:'string',description:'Filter by project ID'},
-        tag_id:{type:'string',description:'Filter by tag ID'},
-        include_done:{type:'boolean',description:'Include completed tasks (default false)'},
-        include_archived:{type:'boolean',description:'Include archived tasks (default false)'},
+      { type:'function', function:{ name:'get_tasks', description:'List tasks (default: open, unarchived). Returns { tasks, total }; at most limit (default 100).', parameters:{ type:'object', properties:{
+        project_id:{type:'string'},
+        tag_id:{type:'string'},
+        include_done:{type:'boolean'},
+        include_archived:{type:'boolean'},
+        include_notes:{type:'boolean',description:'Add a 300-char note preview (off by default)'},
         search_query:{type:'string',description:'Case-insensitive title/notes search'},
-        parents_only:{type:'boolean',description:'Exclude subtasks, return only top-level tasks'},
-        overdue:{type:'boolean',description:'Return only tasks with due date before today'},
-        unscheduled:{type:'boolean',description:'Return only tasks with no due date'},
-        planned_for_today:{type:'boolean',description:'Return only tasks planned for today'},
-        recurring_only:{type:'boolean',description:'Return only recurring tasks'}
+        parents_only:{type:'boolean'},
+        overdue:{type:'boolean'},
+        unscheduled:{type:'boolean'},
+        planned_for_today:{type:'boolean'},
+        recurring_only:{type:'boolean'},
+        limit:{type:'number',description:'Max tasks to return, default 100'}
       }, required:[] }}},
-      { type:'function', function:{ name:'update_task', description:'Update an existing task. Only pass fields you want to change.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID to update'},
-        title:{type:'string',description:'New title'},
-        notes:{type:'string',description:'New notes'},
-        is_done:{type:'boolean',description:'Mark as done/undone'},
-        due_day:{type:'string',description:'Due date YYYY-MM-DD, or empty string to clear'},
-        planned_at:{type:'number',description:'Unix ms timestamp to plan task (e.g. start of today). Null to unplan.'},
-        time_estimate:{type:'number',description:'Time estimate in ms'},
-        time_spent:{type:'number',description:'Time spent in ms'},
-        tag_ids:{type:'array',items:{type:'string'},description:'Bulk-replace all tags with this list'},
-        project_id:{type:'string',description:'Move to project'}
+      { type:'function', function:{ name:'update_task', description:'Change fields of one task; only pass what changes.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'},
+        title:{type:'string'},
+        notes:{type:'string'},
+        is_done:{type:'boolean'},
+        due_day:{type:'string',description:'YYYY-MM-DD, empty string clears'},
+        time_estimate:{type:'number',description:'Milliseconds'},
+        time_spent:{type:'number',description:'Milliseconds'},
+        tag_ids:{type:'array',items:{type:'string'},description:'Replaces all tags'},
+        project_id:{type:'string'}
       }, required:['task_id'] }}},
-      { type:'function', function:{ name:'complete_task', description:'Mark a single task as complete.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID to complete'}
+      { type:'function', function:{ name:'complete_task', description:'Mark one task done.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'}
       }, required:['task_id'] }}},
-      { type:'function', function:{ name:'delete_task', description:'Permanently delete a task. Deleting a parent also removes all subtasks.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID to delete'}
+      { type:'function', function:{ name:'delete_task', description:'Delete a task; a parent takes its subtasks with it.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'}
       }, required:['task_id'] }}},
-      { type:'function', function:{ name:'add_tag_to_task', description:'Add a single tag to a task without modifying its other tags. Idempotent.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID'},
-        tag_id:{type:'string',description:'Tag ID to add'}
+      { type:'function', function:{ name:'add_tag_to_task', description:'Add one tag and keep the others. No-op if already there.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'},
+        tag_id:{type:'string'}
       }, required:['task_id','tag_id'] }}},
-      { type:'function', function:{ name:'remove_tag_from_task', description:'Remove a single tag from a task without modifying its other tags. Errors if tag not present.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID'},
-        tag_id:{type:'string',description:'Tag ID to remove'}
+      { type:'function', function:{ name:'remove_tag_from_task', description:'Remove one tag and keep the others.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'},
+        tag_id:{type:'string'}
       }, required:['task_id','tag_id'] }}},
-      { type:'function', function:{ name:'get_current_task', description:'Get the currently time-tracked task. Returns null when no task has an active timer.', parameters:{type:'object',properties:{},required:[]} }},
-      { type:'function', function:{ name:'start_task', description:'Start the time tracker on a task. Stops other tracking automatically. Cannot start a completed task.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID to start tracking'}
+      { type:'function', function:{ name:'get_current_task', description:'The time-tracked task, or null.', parameters:{type:'object',properties:{},required:[]} }},
+      { type:'function', function:{ name:'start_task', description:'Start the timer on a task, switching from any other. Not for done tasks.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'}
       }, required:['task_id'] }}},
-      { type:'function', function:{ name:'stop_task', description:'Stop the currently running time tracker. Idempotent — succeeds if no timer running.', parameters:{type:'object',properties:{},required:[]} }},
-      { type:'function', function:{ name:'bulk_complete_tasks', description:'Mark multiple tasks as complete in one operation. Max 100 tasks.', parameters:{ type:'object', properties:{
-        task_ids:{type:'array',items:{type:'string'},description:'Array of task IDs to complete'}
+      { type:'function', function:{ name:'stop_task', description:'Stop the timer. Idempotent.', parameters:{type:'object',properties:{},required:[]} }},
+      { type:'function', function:{ name:'bulk_complete_tasks', description:'Mark up to 100 tasks done.', parameters:{ type:'object', properties:{
+        task_ids:{type:'array',items:{type:'string'}}
       }, required:['task_ids'] }}},
-      { type:'function', function:{ name:'bulk_update_tasks', description:'Update multiple tasks with different updates in one operation. Max 100.', parameters:{ type:'object', properties:{
+      { type:'function', function:{ name:'bulk_update_tasks', description:'Apply different updates to up to 100 tasks.', parameters:{ type:'object', properties:{
         updates:{type:'array',items:{type:'object',properties:{
-          task_id:{type:'string',description:'Task ID to update'},
-          title:{type:'string',description:'New title'},
-          notes:{type:'string',description:'New notes'},
-          due_day:{type:'string',description:'Due date YYYY-MM-DD or empty to clear'},
-          tag_ids:{type:'array',items:{type:'string'},description:'Replace all tags'},
-          time_estimate:{type:'number',description:'Time estimate in ms'},
-          time_spent:{type:'number',description:'Time spent in ms'}
-        }},description:'Array of task updates'}
+          task_id:{type:'string'},
+          title:{type:'string'},
+          notes:{type:'string'},
+          due_day:{type:'string',description:'YYYY-MM-DD, empty string clears'},
+          tag_ids:{type:'array',items:{type:'string'}},
+          time_estimate:{type:'number'},
+          time_spent:{type:'number'}
+        }}}
       }, required:['updates'] }}},
-      { type:'function', function:{ name:'move_task_to_project', description:'Move a top-level task to a different project. Errors on subtasks.', parameters:{ type:'object', properties:{
-        task_id:{type:'string',description:'Task ID to move'},
-        project_id:{type:'string',description:'Destination project ID'}
+      { type:'function', function:{ name:'move_task_to_project', description:'Move a top-level task to another project.', parameters:{ type:'object', properties:{
+        task_id:{type:'string'},
+        project_id:{type:'string'}
       }, required:['task_id','project_id'] }}},
-      { type:'function', function:{ name:'reorder_tasks', description:'Reorder tasks within a project or subtasks within a parent. Provide complete ordered list.', parameters:{ type:'object', properties:{
-        task_ids:{type:'array',items:{type:'string'},description:'Complete ordered list of task IDs'},
-        context_id:{type:'string',description:'Project ID or parent task ID'},
-        context_type:{type:'string',enum:['project','parent'],description:'Whether context_id is a project or parent task'}
+      { type:'function', function:{ name:'reorder_tasks', description:'Set the full order of the tasks in a project, or of the subtasks of a parent.', parameters:{ type:'object', properties:{
+        task_ids:{type:'array',items:{type:'string'},description:'Complete ordered list'},
+        context_id:{type:'string',description:'Project id or parent task id'},
+        context_type:{type:'string',enum:['project','parent']}
       }, required:['task_ids','context_id','context_type'] }}},
-      { type:'function', function:{ name:'create_task_with_subtasks', description:'Create a parent task with subtasks in one operation. Returns parentId and subtaskIds.', parameters:{ type:'object', properties:{
-        title:{type:'string',description:'Parent task title'},
-        notes:{type:'string',description:'Parent task notes'},
-        project_id:{type:'string',description:'Project ID for the parent task'},
-        tag_ids:{type:'array',items:{type:'string'},description:'Tag IDs for the parent task'},
-        subtasks:{type:'array',items:{type:'object',properties:{title:{type:'string'},notes:{type:'string'}}},description:'Subtask definitions [{title,notes}]'}
+      { type:'function', function:{ name:'create_task_with_subtasks', description:'Create a parent task and its subtasks.', parameters:{ type:'object', properties:{
+        title:{type:'string'},
+        notes:{type:'string'},
+        project_id:{type:'string'},
+        tag_ids:{type:'array',items:{type:'string'}},
+        subtasks:{type:'array',items:{type:'object',properties:{title:{type:'string'},notes:{type:'string'}}}}
       }, required:['title','subtasks'] }}},
-      { type:'function', function:{ name:'plan_tasks_for_today', description:'Plan tasks for today (adds to Today view) or unplan them. Max 100.', parameters:{ type:'object', properties:{
-        task_ids:{type:'array',items:{type:'string'},description:'Task IDs to plan/unplan'},
-        unplan:{type:'boolean',description:'If true, removes tasks from today instead (default false)'}
+      { type:'function', function:{ name:'plan_tasks_for_today', description:'Put tasks on Today, or take them off.', parameters:{ type:'object', properties:{
+        task_ids:{type:'array',items:{type:'string'},description:'Max 100'},
+        unplan:{type:'boolean'}
       }, required:['task_ids'] }}},
-      { type:'function', function:{ name:'get_worklog', description:'Get worklog summary for a date range: time per day/project/tag, tasks completed, estimate accuracy.', parameters:{ type:'object', properties:{
-        start_date:{type:'string',description:'Start date ISO (e.g. 2026-04-14)'},
-        end_date:{type:'string',description:'End date ISO (e.g. 2026-04-20)'}
+      { type:'function', function:{ name:'get_worklog', description:'Time per day, project and tag plus completed count for a date range.', parameters:{ type:'object', properties:{
+        start_date:{type:'string',description:'YYYY-MM-DD'},
+        end_date:{type:'string',description:'YYYY-MM-DD'}
       }, required:['start_date','end_date'] }}},
 
       // ---------- PROJECTS ----------
-      { type:'function', function:{ name:'get_projects', description:'Get all projects from Super Productivity.', parameters:{type:'object',properties:{},required:[]} }},
-      { type:'function', function:{ name:'create_project', description:'Create a new project.', parameters:{ type:'object', properties:{
-        title:{type:'string',description:'Project title'},
-        description:{type:'string',description:'Project description'},
-        color:{type:'string',description:'Project color hex code (e.g. #2196F3)'}
+      { type:'function', function:{ name:'get_projects', description:'List projects.', parameters:{type:'object',properties:{},required:[]} }},
+      { type:'function', function:{ name:'create_project', description:'Create a project.', parameters:{ type:'object', properties:{
+        title:{type:'string'},
+        description:{type:'string'},
+        color:{type:'string',description:'Hex, e.g. #2196F3'}
       }, required:['title'] }}},
-      { type:'function', function:{ name:'update_project', description:'Update an existing project.', parameters:{ type:'object', properties:{
-        project_id:{type:'string',description:'Project ID to update'},
-        title:{type:'string',description:'New title'},
-        color:{type:'string',description:'New color hex code'}
+      { type:'function', function:{ name:'update_project', description:'Rename or recolour a project.', parameters:{ type:'object', properties:{
+        project_id:{type:'string'},
+        title:{type:'string'},
+        color:{type:'string'}
       }, required:['project_id'] }}},
 
       // ---------- TAGS ----------
-      { type:'function', function:{ name:'get_tags', description:'Get all tags from Super Productivity.', parameters:{type:'object',properties:{},required:[]} }},
-      { type:'function', function:{ name:'create_tag', description:'Create a new tag.', parameters:{ type:'object', properties:{
-        title:{type:'string',description:'Tag title'},
-        color:{type:'string',description:'Tag color hex code (e.g. #FF9800)'}
+      { type:'function', function:{ name:'get_tags', description:'List tags.', parameters:{type:'object',properties:{},required:[]} }},
+      { type:'function', function:{ name:'create_tag', description:'Create a tag.', parameters:{ type:'object', properties:{
+        title:{type:'string'},
+        color:{type:'string',description:'Hex, e.g. #FF9800'}
       }, required:['title'] }}},
-      { type:'function', function:{ name:'update_tag', description:'Update an existing tag.', parameters:{ type:'object', properties:{
-        tag_id:{type:'string',description:'Tag ID to update'},
-        title:{type:'string',description:'New title'},
-        color:{type:'string',description:'New color hex code'},
-        icon:{type:'string',description:'New icon'}
+      { type:'function', function:{ name:'update_tag', description:'Rename, recolour or re-icon a tag.', parameters:{ type:'object', properties:{
+        tag_id:{type:'string'},
+        title:{type:'string'},
+        color:{type:'string'},
+        icon:{type:'string'}
       }, required:['tag_id'] }}},
 
-      // ---------- APP STATE ----------
-      { type:'function', function:{ name:'set_active_work_context', description:'Switch active view to a project or tag.', parameters:{ type:'object', properties:{
-        context_id:{type:'string',description:'Project ID or Tag ID to switch to'}
+      // ---------- APP ----------
+      { type:'function', function:{ name:'set_active_work_context', description:'Switch the app view to a project or tag.', parameters:{ type:'object', properties:{
+        context_id:{type:'string'}
       }, required:['context_id'] }}},
-      { type:'function', function:{ name:'show_notification', description:'Show a notification (snackbar) in the app UI.', parameters:{ type:'object', properties:{
-        message:{type:'string',description:'Notification message'},
-        type:{type:'string',enum:['SUCCESS','INFO','WARNING','ERROR'],description:'Notification type (default INFO)'}
+      { type:'function', function:{ name:'show_notification', description:'Show a snackbar in the app.', parameters:{ type:'object', properties:{
+        message:{type:'string'},
+        type:{type:'string',enum:['SUCCESS','INFO','WARNING','ERROR']}
       }, required:['message'] }}},
     ];
+
 
     // ==================== SYSTEM PROMPT ====================
     var BASE_SYSTEM_PROMPT = 'You are an AI assistant integrated into Super Productivity, a task management app.\nYou can help users manage their tasks, projects, tags, and app state using the provided tools.\n\nRules:\n- Use tools to execute actions. Always confirm what you did.\n- Be concise. Match the user\'s language.\n- Prefer fetching tasks first to get IDs, then operate. Never invent task, project or tag IDs.\n- Summarize tool results human-friendly, don\'t dump raw JSON.\n- When a tool returns an error, explain it in one line and suggest the next step.\n- Time: 30min=1800000ms, 1h=3600000ms.\n';
 
     function buildSystemPrompt() {
       var now = new Date();
-      var pad = function (n) { return (n < 10 ? '0' : '') + n; };
-      var day = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
-      return BASE_SYSTEM_PROMPT + 'Current date: ' + day + ' (local time ' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ').';
+      var today = todayStr();
+      return BASE_SYSTEM_PROMPT +
+        'Today (the user\'s logical day) is ' + today + '; local time ' + pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + '.\n' +
+        'A task sits on Today when its due_day is ' + today + '. Use due_day (YYYY-MM-DD) to schedule a task; there is no separate "planned" field.\n';
     }
 
     // ==================== TOOL EXECUTION ====================
+    // Tools that change data must drop the read cache synchronously: the
+    // dataChanged hook arrives over postMessage and can lose the race against
+    // the next tool call of the same round.
+    var WRITE_TOOLS = {
+      create_task: 1, update_task: 1, complete_task: 1, delete_task: 1,
+      add_tag_to_task: 1, remove_tag_from_task: 1, start_task: 1, stop_task: 1,
+      bulk_complete_tasks: 1, bulk_update_tasks: 1, move_task_to_project: 1,
+      reorder_tasks: 1, create_task_with_subtasks: 1, plan_tasks_for_today: 1,
+      create_project: 1, update_project: 1, create_tag: 1, update_tag: 1,
+    };
+
     async function executeTool(name, args) {
-      return withTimeout(executeToolInner(name, args), 20000, { error: 'Tool timed out: ' + name });
+      var result = await withTimeout(executeToolInner(name, args), 20000, { error: 'Tool timed out: ' + name });
+      if (WRITE_TOOLS[name]) cacheDrop();
+      return result;
+    }
+
+    // dueDay only sets the planner day; a scheduled time and its reminder take
+    // precedence, and the plugin API cannot clear them yet.
+    function dayScheduleWarning(task) {
+      if (!task || !(task.dueWithTime || task.remindAt)) return null;
+      return 'This task has ' + (task.remindAt ? 'a reminder' : 'a scheduled time') +
+        ', which overrides the planner day. The API cannot clear it yet, so the day alone may not move the task: ask the user to remove the time/reminder in the task schedule first.';
     }
 
     async function executeToolInner(name, args) {
@@ -907,7 +1214,7 @@
         switch (name) {
           // ---- TASKS ----
           case 'create_task': {
-            var d = {title:args.title, notes:args.notes||'', tagIds:args.tag_ids||[]};
+            var d = {title:args.title, notes:args.notes||'', tagIds:args.tag_ids||[], isIgnoreShortSyntax:true};
             if(args.project_id) d.projectId = args.project_id;
             if(args.parent_id) d.parentId = args.parent_id;
             if(args.due_day) d.dueDay = args.due_day;
@@ -929,25 +1236,40 @@
             if(args.tag_id) tasks = tasks.filter(function(t){return t.tagIds&&t.tagIds.indexOf(args.tag_id)!==-1;});
             if(args.search_query){var q=args.search_query.toLowerCase();tasks=tasks.filter(function(t){return(t.title&&t.title.toLowerCase().indexOf(q)!==-1)||(t.notes&&t.notes.toLowerCase().indexOf(q)!==-1);});}
             if(args.parents_only) tasks = tasks.filter(function(t){return !t.parentId;});
-            if(args.overdue){var today=new Date().toISOString().slice(0,10);tasks=tasks.filter(function(t){return t.dueDay&&t.dueDay<today;});}
-            if(args.unscheduled) tasks = tasks.filter(function(t){return !t.dueDay&&!t.dueWithTime;});
-            if(args.planned_for_today){var now=new Date(),sod=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime(),eot=sod+86400000;tasks=tasks.filter(function(t){return t.plannedAt&&t.plannedAt>=sod&&t.plannedAt<eot;});}
+            var today = todayStr();
+            if(args.overdue) tasks = tasks.filter(function(t){return t.dueDay && t.dueDay < today;});
+            if(args.unscheduled) tasks = tasks.filter(function(t){return !t.dueDay && !t.dueWithTime;});
+            if(args.planned_for_today) tasks = tasks.filter(function(t){
+              return t.dueDay === today || (t.dueWithTime && localDayString(new Date(t.dueWithTime)) === today);
+            });
             if(args.recurring_only) tasks = tasks.filter(function(t){return t.repeatCfgId!=null;});
-            return tasks.map(function(t){return{id:t.id,title:t.title,isDone:t.isDone,projectId:t.projectId,parentId:t.parentId,tagIds:t.tagIds,dueDay:t.dueDay,plannedAt:t.plannedAt,timeEstimate:t.timeEstimate,timeSpent:t.timeSpent,notes:t.notes?String(t.notes).slice(0,300):null,subTaskIds:t.subTaskIds,doneOn:t.doneOn};});
+            var total = tasks.length;
+            var limit = (typeof args.limit === 'number' && args.limit > 0) ? Math.min(args.limit, 500) : 100;
+            var rows = tasks.slice(0, limit).map(function(t){
+              var row = {id:t.id,title:t.title,isDone:t.isDone,projectId:t.projectId,parentId:t.parentId,tagIds:t.tagIds,dueDay:t.dueDay,dueWithTime:t.dueWithTime,timeEstimate:t.timeEstimate,timeSpent:t.timeSpent,subTaskIds:t.subTaskIds,doneOn:t.doneOn};
+              if(args.include_notes && t.notes) row.notes = String(t.notes).slice(0,300);
+              return row;
+            });
+            return {tasks:rows, total:total};
           }
           case 'update_task': {
             var u={};
             if(args.title!==undefined) u.title=args.title;
             if(args.notes!==undefined) u.notes=args.notes;
             if(args.is_done!==undefined){u.isDone=args.is_done;u.doneOn=args.is_done?Date.now():null;}
-            if(args.due_day!==undefined) u.dueDay=args.due_day||null;
-            if(args.planned_at!==undefined) u.plannedAt=args.planned_at;
+            var udayWarn = null;
+            if(args.due_day!==undefined) {
+              u.dueDay = args.due_day || null;
+              var udTasks = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
+              udayWarn = dayScheduleWarning(udTasks.find(function(t){return t.id===args.task_id;}));
+            }
             if(args.time_estimate!==undefined) u.timeEstimate=args.time_estimate;
             if(args.time_spent!==undefined) u.timeSpent=args.time_spent;
             if(args.tag_ids!==undefined) u.tagIds=args.tag_ids;
             if(args.project_id!==undefined) u.projectId=args.project_id;
-            await PluginAPI.updateTask(args.task_id, u);
-            return {success:true};
+            // isIgnoreShortSyntax keeps a model-written title from being parsed as #tag/@date/+project/30m
+            await PluginAPI.updateTask(args.task_id, u, {isIgnoreShortSyntax:true});
+            return udayWarn ? {success:true, warning:udayWarn} : {success:true};
           }
           case 'complete_task': {
             var ct = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
@@ -993,9 +1315,15 @@
             var startTarget = startPool.find(function(t){return t.id===args.task_id;});
             if(!startTarget) return {error:'Task not found: '+args.task_id};
             if(startTarget.isDone) return {error:'Cannot start a completed task'};
-            if(runningId) PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
-            PluginAPI.dispatchAction({type:'[Task] SetCurrentTask',payload:{task:{id:args.task_id}}});
-            PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
+            if(typeof PluginAPI.startTracking === 'function'){
+              await PluginAPI.startTracking(args.task_id);   // switches the timer over itself
+            } else {
+              if(runningId) PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
+              PluginAPI.dispatchAction({type:'[Task] SetCurrentTask',payload:{task:{id:args.task_id}}});
+              PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
+            }
+            trackedTaskId = args.task_id;
+            trackedKnown = true;
             currentTaskId = args.task_id;
             currentTaskKnown = true;
             return {success:true,stopped_previous:runningId||null};
@@ -1003,10 +1331,12 @@
           case 'stop_task': {
             var activeId = await resolveCurrentTaskId();
             if(!activeId){
-              if(!currentTaskKnown) return {error:'Cannot confirm whether a timer is running. Ask the user to check the app.'};
+              if(!trackedKnown) return {error:'Cannot confirm whether a timer is running. Ask the user to check the app.'};
               return {success:true,already_stopped:true};
             }
-            PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
+            if(typeof PluginAPI.stopTracking === 'function') await PluginAPI.stopTracking();
+            else PluginAPI.dispatchAction({type:'[Task] ToggleStart'});
+            trackedTaskId = null;
             currentTaskId = null;
             return {success:true,stopped:true};
           }
@@ -1037,7 +1367,12 @@
             await PluginAPI.updateTask(args.task_id, {projectId:args.project_id});
             return {success:true};
           case 'reorder_tasks': {
-            if(args.context_type==='project'){
+            var reorderType = args.context_type === 'project' ? 'project' : 'task';
+            if(typeof PluginAPI.reorderTasks === 'function'){
+              await PluginAPI.reorderTasks(args.task_ids, args.context_id, reorderType);
+              return {success:true,ordered_by:reorderType};
+            }
+            if(reorderType === 'project'){
               var allProjects = await cacheGet('projects', function(){ return PluginAPI.getAllProjects(); });
               var reorderProject = allProjects.find(function(p){return p.id===args.context_id;});
               if(!reorderProject) return {error:'Project not found: '+args.context_id};
@@ -1048,21 +1383,27 @@
             return {success:true,ordered_by:'task.subTaskIds'};
           }
           case 'create_task_with_subtasks': {
-            var parentId = await PluginAPI.addTask({title:args.title,notes:args.notes||'',projectId:args.project_id||null,tagIds:args.tag_ids||[]});
+            var parentId = await PluginAPI.addTask({title:args.title,notes:args.notes||'',projectId:args.project_id||null,tagIds:args.tag_ids||[],isIgnoreShortSyntax:true});
             var subIds = [];
             for(var si=0;si<(args.subtasks||[]).length;si++){
               var st=args.subtasks[si];
-              var sid=await PluginAPI.addTask({title:st.title,notes:st.notes||'',parentId:parentId,projectId:args.project_id||null,tagIds:[]});
+              var sid=await PluginAPI.addTask({title:st.title,notes:st.notes||'',parentId:parentId,projectId:args.project_id||null,tagIds:[],isIgnoreShortSyntax:true});
               subIds.push(sid);
             }
             return {parent_id:parentId, subtask_ids:subIds};
           }
           case 'plan_tasks_for_today': {
-            var pnow=new Date(),pstart=new Date(pnow.getFullYear(),pnow.getMonth(),pnow.getDate()).getTime();
-            var pval=args.unplan?null:pstart;
+            // 20.x has no plannedAt: a task sits on Today when its dueDay is today.
+            var pval=args.unplan?null:todayStr();
             var presults=[];
+            var pTasks = await cacheGet('tasks', function(){ return PluginAPI.getTasks(); });
             for(var pi=0;pi<args.task_ids.length;pi++){
-              try{await PluginAPI.updateTask(args.task_ids[pi],{plannedAt:pval});presults.push({task_id:args.task_ids[pi],success:true});}
+              var pTarget = pTasks.find(function(t){return t.id===args.task_ids[pi];});
+              var pWarn = dayScheduleWarning(pTarget);
+              try{
+                await PluginAPI.updateTask(args.task_ids[pi],{dueDay:pval});
+                presults.push(pWarn ? {task_id:args.task_ids[pi],success:true,warning:pWarn} : {task_id:args.task_ids[pi],success:true});
+              }
               catch(e){presults.push({task_id:args.task_ids[pi],success:false,error:e.message});}
             }
             return {results:presults};
@@ -1117,10 +1458,11 @@
 
           // ---- APP STATE ----
           case 'set_active_work_context':
+            // The plugin API has no context switcher yet, so this stays a dispatch.
             PluginAPI.dispatchAction({type:'[WorkContext] SetActiveWorkContext',activeId:args.context_id});
             return {success:true};
           case 'show_notification':
-            PluginAPI.dispatchAction({type:'[Snack] Show',message:args.message||'',data:{type:args.type||'INFO'}});
+            PluginAPI.showSnack({msg:args.message||'', type:args.type||'INFO'});
             return {success:true};
 
           default: return {error:'Unknown tool: '+name};
@@ -1128,23 +1470,80 @@
       } catch (e) { return {error:e.message||String(e)}; }
     }
 
-    // ==================== CONTEXT ====================
-    async function resolveCurrentTaskId() {
+    // ==================== DAY / CONTEXT ====================
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+    function localDayString(date) {
+      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate());
+    }
+
+    // The user's logical day: before the configured start of the next day it is
+    // still the previous calendar day, so never derive it from UTC.
+    function todayStr() {
+      return (dayCtx && dayCtx.todayStr) || localDayString(new Date());
+    }
+
+    async function refreshDayContext() {
       try {
-        if (typeof PluginAPI.getAppState === 'function') {
-          var state = await PluginAPI.getAppState();
-          if (state && (state.currentTaskId !== undefined || state.currentTask)) {
-            currentTaskKnown = true;
-            currentTaskId = state.currentTaskId || (state.currentTask && state.currentTask.id) || null;
-            return currentTaskId;
-          }
+        if (typeof PluginAPI.getDayContext === 'function') {
+          var value = await PluginAPI.getDayContext();
+          if (value && value.todayStr) { dayCtx = value; return dayCtx; }
         }
       } catch (e) {}
-      return currentTaskId;
+      return dayCtx;
+    }
+
+    function registerHooks() {
+      if (typeof PluginAPI.registerHook !== 'function') return;
+      var H = PluginAPI.Hooks || {};
+      try {
+        PluginAPI.registerHook(H.CURRENT_TASK_CHANGE || 'currentTaskChange', function (payload) {
+          trackedKnown = true;
+          currentTaskKnown = true;
+          trackedTaskId = payload && payload.current ? payload.current.id : null;
+          currentTaskId = trackedTaskId;
+        });
+      } catch (e) {}
+      try {
+        PluginAPI.registerHook(H.DAY_CHANGE || 'dayChange', function (payload) {
+          if (payload && payload.todayStr) {
+            dayCtx = {
+              todayStr: payload.todayStr,
+              startOfNextDayDiffMs: dayCtx ? dayCtx.startOfNextDayDiffMs : 0
+            };
+          }
+        });
+      } catch (e) {}
+      try {
+        // Any write, local or synced, invalidates the short read cache.
+        PluginAPI.registerHook(H.DATA_CHANGED || 'dataChanged', function () { cacheDrop(); });
+      } catch (e) {}
+    }
+
+    async function resolveCurrentTaskId() {
+      if (trackedKnown) return trackedTaskId;
+      // plugin.js keeps the currentTaskChange state even while the panel is closed.
+      if (host.ready) {
+        try {
+          var state = await hostCall({ type: 'state:tracking' }, 5000);
+          if (state && state.known) {
+            trackedKnown = true;
+            trackedTaskId = state.taskId || null;
+            currentTaskId = trackedTaskId;
+            return trackedTaskId;
+          }
+        } catch (e) {}
+      }
+      return trackedKnown ? trackedTaskId : currentTaskId;
     }
 
     async function buildContext() {
       try {
+        await refreshDayContext();
+        var active = null;
+        try { if (typeof PluginAPI.getActiveWorkContext === 'function') active = await PluginAPI.getActiveWorkContext(); } catch (e) {}
+        var selected = null;
+        try { if (typeof PluginAPI.getSelectedTask === 'function') selected = await PluginAPI.getSelectedTask(); } catch (e) {}
         // A host call that never settles must not block the whole turn, and
         // the iframe API surface is filtered: fall back to getTasks() when the
         // context reader is unavailable or slow.
@@ -1155,21 +1554,46 @@
         }
         var projects = (await withTimeout(cacheGet('projects', function(){ return PluginAPI.getAllProjects(); }), 4000, [])) || [];
         var tags = (await withTimeout(cacheGet('tags', function(){ return PluginAPI.getAllTags(); }), 4000, [])) || [];
-        var active = tasks.filter(function(t){return !t.isDone;}).slice(0,30);
-        var cur = currentTaskId ? tasks.find(function(t){return t.id===currentTaskId;}) : null;
+        var activeTasks = tasks.filter(function(t){return !t.isDone;}).slice(0,30);
+        var curId = await resolveCurrentTaskId();
+        var cur = curId ? tasks.find(function(t){return t.id===curId;}) : null;
         return JSON.stringify({
-          currentDate:new Date().toISOString().slice(0,10), currentTime:new Date().toLocaleTimeString(),
-          currentTask:cur?{id:cur.id,title:cur.title}:null,
-          stats:{total:tasks.length,active:active.length},
-          activeTasks:active.map(function(t){return{id:t.id,title:t.title,dueDay:t.dueDay,timeEstimate:t.timeEstimate};}),
-          projects:projects.map(function(p){return{id:p.id,title:p.title,taskCount:p.taskIds?p.taskIds.length:0};}),
-          tags:tags.map(function(t){return{id:t.id,title:t.title};}),
+          today: todayStr(),
+          startOfNextDayDiffMs: dayCtx ? dayCtx.startOfNextDayDiffMs : 0,
+          now: new Date().toISOString(),
+          activeWorkContext: active ? {id:active.id, title:active.title, type:active.type} : null,
+          selectedTask: selected ? {id:selected.id, title:selected.title} : null,
+          currentTask: cur ? {id:cur.id,title:cur.title} : null,
+          stats:{total:tasks.length,active:activeTasks.length},
+          activeTasks:activeTasks.map(function(t){return{id:t.id,title:t.title,dueDay:t.dueDay,dueWithTime:t.dueWithTime,timeEstimate:t.timeEstimate,projectId:t.projectId};}),
+          projects:projects.slice(0,40).map(function(p){return{id:p.id,title:p.title,taskCount:p.taskIds?p.taskIds.length:0};}),
+          tags:tags.slice(0,40).map(function(t){return{id:t.id,title:t.title};}),
         });
       } catch(e) { return '{"error":"'+e.message+'"}'; }
     }
 
     // ==================== OPENAI API ====================
     function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+    function normalizeBaseUrl() {
+      return (config && config.baseUrl ? config.baseUrl : 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+    }
+
+    // Mirrors manifest.allowedHosts. The host bridge fails closed for any other
+    // host, and its error is not actionable on its own.
+    var ALLOWED_HOSTS = ['api.deepseek.com', 'api.openai.com', 'openrouter.ai', 'localhost', '127.0.0.1'];
+
+    function endpointHostWarning(url) {
+      var host = '';
+      try { host = new URL(url).hostname; } catch (e) {
+        return 'Enter a full URL, e.g. https://api.openai.com/v1';
+      }
+      if (!host) return 'Enter a full URL, e.g. https://api.openai.com/v1';
+      if (ALLOWED_HOSTS.indexOf(host) !== -1) return null;
+      return 'The host "' + host + '" is not in this plugin\'s allowedHosts list (' +
+        ALLOWED_HOSTS.join(', ') + '), so the app blocks the request. Add it to allowedHosts ' +
+        'in manifest.json and reinstall the plugin.';
+    }
 
     function buildRequestBody(payload) {
       var body = {
@@ -1191,24 +1615,27 @@
       if (config && config.debug === false) return;
       var container = document.getElementById('chat-container');
       if (!container) return;
+      var stick = isNearBottom(container);
       var line = document.createElement('div');
       line.className = 'diag-line';
       line.textContent = (diagT0 ? (Date.now() - diagT0) + 'ms ' : '') + text;
       container.appendChild(line);
-      container.scrollTop = container.scrollHeight;
+      stickToBottom(container, stick);
     }
 
     async function httpChat(body, signal) {
-      var baseUrl = (config.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      var baseUrl = normalizeBaseUrl();
+      var apiKey = await keyForDirectFetch();
+      if (!apiKey) throw new Error('No API key available for a direct request.');
       var lastErr = null;
       diagT0 = Date.now();
-      diag('POST ' + baseUrl + '/chat/completions model=' + (body.model || '?') + ' stream=' + (body.stream ? 1 : 0) + ' msgs=' + (body.messages ? body.messages.length : 0));
+      diag('POST(fetch) ' + baseUrl + '/chat/completions model=' + (body.model || '?') + ' stream=' + (body.stream ? 1 : 0) + ' msgs=' + (body.messages ? body.messages.length : 0));
       for (var attempt = 1; attempt <= 3; attempt++) {
         var resp = null;
         try {
           resp = await fetch(baseUrl + '/chat/completions', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + config.apiKey },
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
             body: JSON.stringify(body),
             signal: signal
           });
@@ -1349,31 +1776,59 @@
       }
     }
 
-    function bridgeAvailable() {
-      return typeof PluginAPI !== 'undefined' && typeof PluginAPI.request === 'function';
+    // The chat call runs in plugin.js: the key never leaves secret storage and
+    // the plain message round-trip is not bound by the iframe bridge's 30 s cap.
+    async function hostChat(body, signal) {
+      var url = normalizeBaseUrl() + '/chat/completions';
+      var plain = {};
+      for (var k in body) plain[k] = body[k];
+      delete plain.stream;
+      diagT0 = Date.now();
+      diag('POST(host) ' + url + ' model=' + (plain.model || '?') +
+        ' msgs=' + (plain.messages ? plain.messages.length : 0));
+      var res = await hostCall({ type: 'chat:complete', url: url, body: plain, timeoutMs: 120000 });
+      if (res && res.ok) {
+        diag('host answered in ' + (Date.now() - diagT0) + 'ms');
+        return normalizeCompletion(res.data);
+      }
+      var err = new Error((res && res.message) || 'Request failed');
+      if (res && res.status) err.status = res.status;
+      throw err;
     }
 
-    // PluginAPI.request is the documented way for a plugin to reach the network:
-    // it needs the "http" permission plus an "allowedHosts" entry, and the host
-    // applies its URL/private-network guards. It returns a complete JSON body,
-    // so it cannot stream.
-    async function bridgeChat(body) {
-      var baseUrl = (config.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-      var bridgeBody = {};
-      for (var k in body) bridgeBody[k] = body[k];
-      delete bridgeBody.stream;
-      diagT0 = Date.now();
-      diag('POST(bridge) ' + baseUrl + '/chat/completions model=' + (bridgeBody.model || '?') +
-        ' msgs=' + (bridgeBody.messages ? bridgeBody.messages.length : 0));
-      var data = await PluginAPI.request(baseUrl + '/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + config.apiKey },
-        body: bridgeBody,
-        timeout: 120000,
-        responseType: 'json'
-      });
-      diag('bridge answered in ' + (Date.now() - diagT0) + 'ms');
-      return normalizeCompletion(data);
+    // Newer models reject max_tokens / temperature; rebuild the body without them.
+    function paramFallbackBody(body, detail) {
+      var retry = {};
+      for (var k in body) retry[k] = body[k];
+      var changed = false;
+      if (/max_tokens/i.test(detail)) {
+        delete retry.max_tokens;
+        retry.max_completion_tokens = config.maxTokens || 4096;
+        changed = true;
+      }
+      if (/temperature/i.test(detail)) { delete retry.temperature; changed = true; }
+      return changed ? retry : null;
+    }
+
+    async function hostCompletion(body, signal) {
+      var attemptBody = body;
+      var usedParamFallback = false;
+      for (var tries = 1; ; tries++) {
+        try {
+          return await hostChat(attemptBody, signal);
+        } catch (e) {
+          if (!e || e.name === 'AbortError') throw e;
+          if (tries <= 3 && (e.status === 429 || (e.status && e.status >= 500))) {
+            await sleep(700 * tries);
+            continue;
+          }
+          if (e.status === 400 && !usedParamFallback) {
+            var retryBody = paramFallbackBody(attemptBody, String(e.message || ''));
+            if (retryBody) { attemptBody = retryBody; usedParamFallback = true; continue; }
+          }
+          throw e;
+        }
+      }
     }
 
     // A private controller per round: the first-byte deadline and the bridge
@@ -1437,22 +1892,30 @@
 
     async function chatCompletion(payload, signal) {
       var body = buildRequestBody(payload);
-      var bridge = bridgeAvailable();
-      if (!bridge) return viaFetch(body, signal, 20000);   // desktop/web: no bridge at all
       if (preferDirectFetch()) {
-        // Opt-in only: direct fetch is the only streaming path, but in the
-        // Android app it hangs before the response headers.
+        // Opt-in only: a direct request is the only path that can stream, but in
+        // the Android app it can hang before the response headers.
         try {
           return await viaFetch(body, signal, 12000);
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
-          diag('direct fetch unusable (' + (e && e.message ? e.message : e) + '), switching to PluginAPI.request');
+          diag('direct fetch unusable (' + (e && e.message ? e.message : e) + '), switching to the host bridge');
           config.transport = 'bridge';
           config.preferFetch = false;
           try { saveConfig(config); } catch (e2) {}
         }
       }
-      return bridgeChat(body);
+      if (host.ready) {
+        try {
+          return await hostCompletion(body, signal);
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          if (e && (e.status || /no API key/i.test(String(e.message || '')))) throw e;
+          diag('host transport failed (' + (e && e.message ? e.message : e) + '), trying the direct network');
+          return await viaFetch(body, signal, 15000);
+        }
+      }
+      return viaFetch(body, signal, 20000);   // no host script at all
     }
 
     var streamPreview = { el: null };
@@ -1465,6 +1928,7 @@
     function onStreamText(text) {
       var container = document.getElementById('chat-container');
       if (!container) return;
+      var stick = isNearBottom(container);
       if (!streamPreview.el) {
         var wrap = document.createElement('div');
         wrap.className = 'message assistant';
@@ -1475,13 +1939,15 @@
         streamPreview.el = wrap;
       }
       streamPreview.el.querySelector('.msg-bubble').textContent = text;
-      container.scrollTop = container.scrollHeight;
+      stickToBottom(container, stick);
     }
 
     // ==================== CHAT ====================
     async function sendMessage(userText) {
       if (!userText.trim() || isProcessing) return;
-      if (!config || !config.apiKey) { showConfigWarning(); return; }
+      if (!hasKey()) { showConfigWarning(); return; }
+      var hostWarn = endpointHostWarning(normalizeBaseUrl());
+      if (hostWarn) { displayError(hostWarn); return; }
 
       isProcessing = true; updateSendBtn();
       displayMessage('user', userText);
@@ -1493,13 +1959,21 @@
       var allActions = [];
       var controller = new AbortController();
       activeRequest = controller;
-      var watchdog = setTimeout(function () {
-        if (myToken === runToken) {
-          diag('watchdog: still running after 90s, resetting the panel');
+      // Idle watchdog, re-armed before every request and every tool call. It has
+      // to outlive one host request (120s), otherwise a slow answer of a single
+      // round would be reported as a hung panel.
+      var WATCHDOG_MS = 180000;
+      var watchdog = null;
+      function touchWatchdog() {
+        if (watchdog) clearTimeout(watchdog);
+        watchdog = setTimeout(function () {
+          if (myToken !== runToken) return;
+          diag('watchdog: no progress for ' + Math.round(WATCHDOG_MS / 1000) + 's, resetting the panel');
           try { controller.abort(); } catch (e) {}
           stopGeneration();
-        }
-      }, 90000);
+        }, WATCHDOG_MS);
+      }
+      touchWatchdog();
 
       try {
         var ctx = await buildContext();
@@ -1510,6 +1984,7 @@
           var payload = [{ role: 'system', content: buildSystemPrompt() }].concat(history);
 
           streamPreviewReset();
+          touchWatchdog();
           var res = await chatCompletion(payload, controller.signal);
 
           if (res.tool_calls && res.tool_calls.length) {
@@ -1521,6 +1996,7 @@
               var args = {};
               try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {}
               setThinkingText(thinkingEl, 'Running ' + tc.function.name + '...');
+              touchWatchdog();
               var result = await executeTool(tc.function.name, args);
               allActions.push({ name: tc.function.name, args: args, result: result });
               messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result).slice(0, 6000) });
@@ -1676,8 +2152,21 @@
     }
 
     // ==================== UI ====================
+    // Auto-scroll only when the user is already at the bottom, so reading older
+    // messages is not interrupted by a stream or a diagnostics line.
+    function isNearBottom(el) {
+      if (!el || typeof el.scrollHeight !== 'number' || typeof el.clientHeight !== 'number') return true;
+      return (el.scrollHeight - el.scrollTop - el.clientHeight) < 80;
+    }
+
+    function stickToBottom(el, wasAtBottom) {
+      if (!el || !wasAtBottom) return;
+      el.scrollTop = el.scrollHeight;
+    }
+
     function displayMessage(role,text) {
       var c=document.getElementById('chat-container');
+      var stick=isNearBottom(c);
       var w=c.querySelector('.welcome'); if(w)w.remove();
       var d=document.createElement('div'); d.className='message '+role;
       var b=document.createElement('div'); b.className='msg-bubble';
@@ -1685,10 +2174,11 @@
       else { b.textContent = text; }
       d.appendChild(b);
       var t=document.createElement('div'); t.className='msg-time'; t.textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}); d.appendChild(t);
-      c.appendChild(d); c.scrollTop=c.scrollHeight;
+      c.appendChild(d); stickToBottom(c, stick);
     }
     function displayActions(actions) {
       var c=document.getElementById('chat-container');
+      var stick=isNearBottom(c);
       var d=document.createElement('div'); d.className='action-cards message assistant';
       for(var i=0;i<actions.length;i++){var a=actions[i];
         var card=document.createElement('div'); card.className='action-card '+(a.result.error?'error':'success');
@@ -1697,26 +2187,28 @@
         var dt=document.createElement('span'); dt.className='action-detail'; dt.textContent=a.args.title||a.args.task_id?(a.args.title||a.args.task_id.slice(0,8)+'...'):'';
         card.appendChild(ic);card.appendChild(n);card.appendChild(dt);d.appendChild(card);
       }
-      c.appendChild(d); c.scrollTop=c.scrollHeight;
+      c.appendChild(d); stickToBottom(c, stick);
     }
     function displayError(msg) {
       var c=document.getElementById('chat-container');
+      var stick=isNearBottom(c);
       var d=document.createElement('div'); d.className='error-banner'; d.textContent='⚠ '+msg;
-      d.onclick=function(){d.remove();}; c.appendChild(d); c.scrollTop=c.scrollHeight;
+      d.onclick=function(){d.remove();}; c.appendChild(d); stickToBottom(c, stick);
     }
     function showThinking(text) {
       var c=document.getElementById('chat-container');
+      var stick=isNearBottom(c);
       var d=document.createElement('div'); d.className='message assistant';
       d.innerHTML='<div class="thinking"><div class="thinking-dots"><span></span><span></span><span></span></div><span class="thinking-text"></span></div>';
       d.querySelector('.thinking-text').textContent=text||'Thinking...';
-      c.appendChild(d); c.scrollTop=c.scrollHeight; return d;
+      c.appendChild(d); stickToBottom(c, stick); return d;
     }
     function setThinkingText(el,text){
       if(!el)return;
       var t=el.querySelector('.thinking-text');
       if(t)t.textContent=text;
       var c=document.getElementById('chat-container');
-      if(c)c.scrollTop=c.scrollHeight;
+      stickToBottom(c, isNearBottom(c));
     }
     function removeThinking(el){if(el&&el.parentNode)el.parentNode.removeChild(el);}
     function showWelcome() {
@@ -1853,6 +2345,8 @@
         var t=input.value;if(t.trim()){sendMessage(t);input.value='';autoResize();}
       });
       document.getElementById('settings-test').addEventListener('click',testConnection);
+      var keyRemove = document.getElementById('cfg-key-remove');
+      if (keyRemove) keyRemove.addEventListener('click', function () { removeSavedKey(); });
       window.addEventListener('beforeunload',function(){
         stopGeneration();
         if(saveTimer){ clearTimeout(saveTimer); saveTimer=null; saveConversations(); }
@@ -1878,7 +2372,7 @@
         updateConvSelector();
         closeConvDropdown();
       });
-      convDropdown.addEventListener('click', function(e) {
+      convDropdown.addEventListener('click', async function(e) {
         var convId = e.target.getAttribute('data-conv-id');
         if (!convId) {
           // Check parent
@@ -1889,10 +2383,10 @@
         if (e.target.classList.contains('conv-item-delete')) {
           e.stopPropagation();
           if (confirm('Delete this conversation?')) {
-            deleteConversation(convId);
+            await deleteConversation(convId);
             var container = document.getElementById('chat-container');
+            container.innerHTML = '';
             if (messages.length > 0) {
-              container.innerHTML = '';
               renderAllMessages();
             } else {
               showWelcome();
@@ -1902,7 +2396,7 @@
           }
         } else {
           // Switch to selected conversation
-          switchConversation(convId);
+          await switchConversation(convId);
           var container = document.getElementById('chat-container');
           container.innerHTML = '';
           if (messages.length > 0) {
@@ -1918,32 +2412,33 @@
     }
 
     async function initPlugin() {
+      initHostBridge();
+      registerHooks();
       setupEventListeners();
-      patchPluginWrites();
-      var hasConfig = await loadConfig();
+      await migrateLegacyStore();
+      await loadConfig();
+      await reconcileApiKey();
+      await refreshDayContext();
       updateModelBadge();
 
-      // Migrate old single-conversation format if needed
-      await migrateOldFormat();
-
-      if (!hasConfig) {
+      if (!hasKey()) {
         showConfigWarning();
         updateConvSelector();
-      } else {
-        var hasConversations = await loadConversations();
-        if (!hasConversations || !conversations || conversations.list.length === 0) {
-          createConversation('New Chat');
-          showWelcome();
-        } else {
-          var active = getActiveConv();
-          if (active && active.messages && active.messages.length > 0) {
-            renderAllMessages();
-          } else {
-            showWelcome();
-          }
-        }
-        updateConvSelector();
+        return;
       }
+      var hasConversations = await loadConversations();
+      if (!hasConversations || !conversations || conversations.list.length === 0) {
+        createConversation('New Chat');
+        showWelcome();
+      } else {
+        await loadActiveMessages();
+        if (messages.length > 0) {
+          renderAllMessages();
+        } else {
+          showWelcome();
+        }
+      }
+      updateConvSelector();
     }
 
     function waitForPlugin() {

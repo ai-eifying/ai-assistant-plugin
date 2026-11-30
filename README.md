@@ -12,18 +12,20 @@ An OpenAI-powered AI assistant plugin that lets you manage tasks, projects, and 
 - 📊 Worklog reports: time per day/project/tag, estimate accuracy
 - 🔄 Agentic tool calling — AI auto-executes operations (up to 10 rounds)
 - 📝 Markdown rendering for AI responses (headers, tables, code blocks, lists)
-- ⚡ Streaming responses with a live preview (falls back to plain requests when the endpoint does not support it)
+- 🔐 The API key lives in the app's device-only secret storage — never synced, exported or backed up
+- 🌐 Requests run through the host HTTP bridge (`plugin.js` + `PluginAPI.request`), so the key never enters the panel and there is no 30 s bridge cap
+- ⚡ Optional streaming via a direct request, with an automatic fall back to the bridge
 - 🛑 Stop button — cancel a running request at any time
 - 🔁 Automatic retry on 429/5xx with `Retry-After` support, plus `max_completion_tokens` compatibility for newer models
 - 💬 Multiple conversations with a dropdown selector
-- ⚙️ Configurable: API key, base URL, model, max tokens, temperature, streaming
+- ⚙️ Configurable: base URL, model, max tokens, temperature, streaming
 
 ## Installation
 
 1. Download the latest `ai-assistant-plugin.zip` from Releases
-2. Open Super Productivity → Settings → Plugins → Load unpacked
-3. Select the zip file
-4. Click the ⚙️ button in the plugin panel to configure your API key
+2. Open Super Productivity → Settings → Plugins → *Choose plugin file* (at the bottom of the list)
+3. Select the zip file and confirm the data-sharing notice
+4. Open the panel (plugin side panel, or the *AI Assistant: open chat* shortcut) and click ⚙️ to add your API key
 
 ## Configuration
 
@@ -31,14 +33,19 @@ Click the ⚙️ button in the top-right corner of the plugin panel:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| API Key | *(required)* | Your OpenAI API key |
+| API Key | *(required)* | Your OpenAI-compatible API key. Kept in the app's device-only secret store; the panel never receives it |
 | Base URL | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | Model | `gpt-4o` | Model name |
 | Max Tokens | `4096` | Max response tokens |
 | Temperature | `0.7` | Response creativity (0-2), omitted when left empty |
-| Stream responses | on | Turn off if the endpoint rejects streamed tool calls |
+| Stream answers | off | Needs a direct request from the panel; on Android that can stall, so the turn falls back to the host bridge after ~12 s |
+| Show request diagnostics | on | Prints request phases into the chat |
 
-The **Test** button sends a one-token request and reports whether the endpoint and key work.
+The **Test** button sends a one-token request through the same transport the chat uses
+(with the key currently typed, so it can be tested before saving).
+
+A key saved by an older version inside the synced plugin data is moved into secret
+storage on first start and removed from the synced blob.
 
 Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, etc.)
 
@@ -74,22 +81,37 @@ Supports any OpenAI-compatible API (DeepSeek, Claude via proxy, local models, et
 | `planned_for_today` | Planned for today |
 | `recurring_only` | Only recurring tasks |
 
-## Network transport (v1.9.0+)
+## How it talks to Super Productivity (v2.0.0)
 
-Plugin iframes are served through `srcdoc` and, per the plugin guide, "remote assets
-depend on the app/runtime CSP and should not be relied on". On the Android app a direct
-`fetch()` from the panel hangs before the response headers and never settles — not even
-after `abort()`. So:
+The plugin uses the current plugin API (`docs/plugin-development.md`, `types.ts`):
 
-1. The plugin first tries `fetch` (the only way to stream) and races it against a 12s
-   deadline (`Promise.race`, because abort does not settle a stuck fetch in that WebView).
-2. On timeout it switches to `PluginAPI.request`, the host's guarded HTTP bridge, and
-   stores `transport: "bridge"` in its config, so later turns skip step 1.
-3. `manifest.json` therefore declares `"http"` in `permissions`, an `allowedHosts` list and
-   a `dataSharing` block (the host rejects `PluginAPI.request` without the first two).
-
-Consequence: replies are not streamed in the app (the bridge returns whole JSON). The
-Stream toggle still applies to runtimes where direct `fetch` works.
+- **`plugin.js` is the host-side controller.** It registers the *AI Assistant: open chat*
+  shortcut, listens to `currentTaskChange`, and answers the panel's message round-trips:
+  secrets (`getSecret`/`setSecret`/`deleteSecret`), the tracked task, and the chat call.
+- **The panel (`index.html`) never sees the API key.** It asks `plugin.js` for a completion;
+  the host script reads the key from secret storage and calls `PluginAPI.request`
+  (declared with `"http"` + `allowedHosts`). The message round-trip is not bound by the
+  iframe bridge's 30 s API-call timeout, which a chat completion easily exceeds.
+- **Streaming stays opt-in.** Only a direct `fetch` can stream; in the Android app the
+  WebView can stall one before the response headers, so it is raced against a 12 s
+  deadline and the turn continues through the bridge. The config remembers the result.
+- **Custom endpoints must be declared.** A base URL whose host is not in
+  `allowedHosts` cannot be reached through the host bridge; the plugin says so in Settings
+  and refuses the turn instead of failing with an opaque error. Add the host to
+  `manifest.json` and reinstall to use a self-hosted server.
+- **Tasks use the current fields:** the logical day comes from `getDayContext()`
+  (`todayStr`, start-of-next-day offset) instead of UTC dates, "on Today" means
+  `dueDay === todayStr` — there is no `plannedAt` any more. Titles created or renamed by
+  the model are passed with `isIgnoreShortSyntax: true`.
+- **Timers use `startTracking()` / `stopTracking()`** and the tracked task is read from the
+  `currentTaskChange` hook (plugin.js keeps it even while the panel is closed). Task
+  ordering uses `reorderTasks()`, notifications use `showSnack()`.
+- **Synced data is keyed**, not one blob: `settings`, `conv-index` and `conv:<id>`, so a
+  turn writes one conversation and the plugin store stays syncable. Keys cannot be deleted
+  through the API, so a deleted conversation is emptied instead.
+- `manifest.json` declares `hooks`, `permissions` (including the secret methods),
+  `allowedHosts`, `dataSharing`, `sidePanel`, `uiKit` and `minSupVersion` accordingly;
+  `minSupVersion` is 20.1.0, the release every method here is verified against.
 
 ## How requests are built (v1.8.0+)
 
@@ -101,9 +123,9 @@ Stream toggle still applies to runtimes where direct `fetch` works.
 ## Development
 
 ```
-├── manifest.json        # Plugin metadata
-├── plugin.js            # Background: register buttons/shortcuts
-├── index.html           # Chat UI + AI integration (all inline)
+├── manifest.json        # Plugin metadata, permissions, hooks, allowedHosts, dataSharing
+├── plugin.js            # Host side: secret storage, chat request, shortcut, tracking hook
+├── index.html           # Chat UI + tool execution (all inline)
 ├── icon.svg             # Plugin icon
 └── tests/               # Offline unit tests + local e2e harness
 ```
@@ -111,8 +133,8 @@ Stream toggle still applies to runtimes where direct `fetch` works.
 ### Tests
 
 ```bash
-node tests/unit.test.js          # 46 assertions, no dependencies
-python3 tests/e2e/server.py 8765 # mock PluginAPI + mock OpenAI endpoint
+node tests/unit.test.js          # 117 assertions, no dependencies
+python3 tests/e2e/server.py 8765 # mock PluginAPI, mock plugin.js, mock OpenAI endpoint
 curl -s http://127.0.0.1:8765/index.html | head -3
 ```
 
@@ -136,8 +158,8 @@ Output: `ai-assistant-plugin.zip` in the project root.
 
 ## Requirements
 
-- Super Productivity v13.0.0+
-- OpenAI-compatible API key
+- Super Productivity v20.1.0+
+- An OpenAI-compatible API key (entered in the plugin, stored on the device only)
 
 ## License
 

@@ -1,14 +1,25 @@
 (function () {
   var base = window.location.origin;
+  var settings = {
+    baseUrl: base + '/v1',
+    model: 'mock-model',
+    maxTokens: 1024,
+    temperature: 0.2,
+    stream: false
+  };
   var store = {
-    'ai-assistant-config': {
-      apiKey: 'test-key',
-      baseUrl: base + '/v1',
-      model: 'mock-model',
-      maxTokens: 1024,
-      temperature: 0.2,
-      stream: false
-    }
+    settings: JSON.stringify(settings),
+    'conv-index': JSON.stringify({
+      activeId: 'conv_e2e',
+      list: [{ id: 'conv_e2e', title: 'Plan my day', createdAt: 1795783417596, updatedAt: 1795783421007, count: 1 }]
+    }),
+    'conv:conv_e2e': JSON.stringify({
+      id: 'conv_e2e',
+      title: 'Plan my day',
+      createdAt: 1795783417596,
+      updatedAt: 1795783421007,
+      messages: [{ role: 'user', content: 'Plan my day' }]
+    })
   };
   var tasks = [
     { id: 't1', title: 'Write report', isDone: false, projectId: 'p1', tagIds: ['g1'], dueDay: '2026-11-30', timeEstimate: 3600000, timeSpent: 0, notes: 'quarterly', subTaskIds: [], parentId: null },
@@ -18,30 +29,48 @@
   var tags = [{ id: 'g1', title: 'urgent', color: '#f00' }];
 
   function clone(x) { return JSON.parse(JSON.stringify(x)); }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function today() {
+    var d = new Date();
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
 
   window.__mockCalls = [];
   window.__persisted = null;
   window.__actions = [];
+  window.__secrets = { 'openai-api-key': 'test-key' };
 
   window.PluginAPI = {
-    loadSyncedData: function () { return Promise.resolve(JSON.stringify(store)); },
-    persistDataSynced: function (json) {
-      window.__persisted = json;
-      try { store = JSON.parse(json); } catch (e) {}
-      try { fetch(base + '/__persist', { method: 'POST', body: json }); } catch (e) {}
+    cfg: { theme: 'light', appVersion: '20.1.0', platform: 'android', isDev: false },
+    Hooks: {
+      CURRENT_TASK_CHANGE: 'currentTaskChange',
+      DAY_CHANGE: 'dayChange',
+      DATA_CHANGED: 'dataChanged',
+      PERSISTED_DATA_CHANGED: 'persistedDataChanged'
+    },
+    registerHook: function () { return true; },
+    loadSyncedData: function (key) {
+      var k = key || '__legacy';
+      return Promise.resolve(Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null);
+    },
+    persistDataSynced: function (json, key) {
+      window.__persisted = { key: key || null, data: json };
+      store[key || '__legacy'] = json;
+      try { fetch(base + '/__persist', { method: 'POST', body: JSON.stringify(window.__persisted) }); } catch (e) {}
       return Promise.resolve();
     },
     getTasks: function () { window.__mockCalls.push('getTasks'); return Promise.resolve(clone(tasks)); },
     getArchivedTasks: function () { window.__mockCalls.push('getArchivedTasks'); return Promise.resolve([]); },
     getCurrentContextTasks: function () { window.__mockCalls.push('getCurrentContextTasks'); return Promise.resolve(clone(tasks)); },
+    getSelectedTask: function () { return Promise.resolve(null); },
+    getActiveWorkContext: function () { return Promise.resolve({ id: 'p1', type: 'PROJECT', title: 'Work', taskIds: ['t1'] }); },
+    getDayContext: function () { return Promise.resolve({ todayStr: today(), startOfNextDayDiffMs: 0 }); },
     getAllProjects: function () { window.__mockCalls.push('getAllProjects'); return Promise.resolve(clone(projects)); },
     getAllTags: function () { window.__mockCalls.push('getAllTags'); return Promise.resolve(clone(tags)); },
-    getAppState: function () { return Promise.resolve({ currentTaskId: null }); },
     addTask: function (t) {
       window.__mockCalls.push('addTask');
       var id = 't' + (tasks.length + 1);
-      var row = { id: id, title: t.title || '', isDone: false, projectId: t.projectId || null, parentId: t.parentId || null, tagIds: t.tagIds || [], subTaskIds: [], dueDay: t.dueDay || null, plannedAt: t.plannedAt || null, timeEstimate: t.timeEstimate || 0, timeSpent: 0, notes: t.notes || '' };
-      tasks.push(row);
+      tasks.push({ id: id, title: t.title || '', isDone: false, projectId: t.projectId || null, parentId: t.parentId || null, tagIds: t.tagIds || [], subTaskIds: [], dueDay: t.dueDay || null, timeEstimate: t.timeEstimate || 0, timeSpent: 0, notes: t.notes || '' });
       return Promise.resolve(id);
     },
     updateTask: function (id, updates) {
@@ -54,13 +83,59 @@
       tasks = tasks.filter(function (t) { return t.id !== id; });
       return Promise.resolve();
     },
+    reorderTasks: function (ids, ctx) {
+      window.__mockCalls.push('reorderTasks');
+      return Promise.resolve();
+    },
+    selectTask: function () { return Promise.resolve(); },
+    startTracking: function (id) { window.__mockCalls.push('startTracking:' + id); return Promise.resolve(); },
+    stopTracking: function () { window.__mockCalls.push('stopTracking'); return Promise.resolve(); },
     addProject: function () { return Promise.resolve('p2'); },
     updateProject: function () { return Promise.resolve(); },
     addTag: function () { return Promise.resolve('g2'); },
     updateTag: function () { return Promise.resolve(); },
     dispatchAction: function (a) { window.__actions.push(a); return Promise.resolve(); },
-    showSnack: function () {},
-    notify: function () {},
-    openDialog: function () {}
+    showSnack: function (cfg) { window.__actions.push({ type: 'snack', cfg: cfg }); },
+    showIndexHtmlAsView: function () {}
   };
+
+  // Stand-in for plugin.js: answer the iframe's PLUGIN_MESSAGE round-trips.
+  var SECRET_KEY = 'openai-api-key';
+  function handle(message) {
+    var type = message && message.type;
+    if (type === 'secret:get') return Promise.resolve(window.__secrets[SECRET_KEY] || null);
+    if (type === 'secret:set') { window.__secrets[SECRET_KEY] = String(message.value || ''); return Promise.resolve(true); }
+    if (type === 'secret:clear') { delete window.__secrets[SECRET_KEY]; return Promise.resolve(true); }
+    if (type === 'state:tracking') return Promise.resolve({ taskId: null, known: true });
+    if (type === 'panel:open') return Promise.resolve(true);
+    if (type === 'chat:complete') {
+      var key = message.key || window.__secrets[SECRET_KEY] || '';
+      return fetch(message.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+        body: JSON.stringify(message.body)
+      }).then(function (resp) {
+        return resp.text().then(function (text) {
+          if (!resp.ok) return { ok: false, status: resp.status, message: 'status ' + resp.status + ' ' + text.slice(0, 200) };
+          return { ok: true, data: JSON.parse(text) };
+        });
+      });
+    }
+    throw new Error('Unknown message type: ' + type);
+  }
+
+  window.addEventListener('message', function (event) {
+    var data = event.data || {};
+    if (data.type !== 'PLUGIN_MESSAGE' || !data.messageId) return;
+    Promise.resolve()
+      .then(function () { return handle(data.message); })
+      .then(
+        function (result) {
+          window.postMessage({ type: 'PLUGIN_MESSAGE_RESPONSE', messageId: data.messageId, result: result }, '*');
+        },
+        function (err) {
+          window.postMessage({ type: 'PLUGIN_MESSAGE_ERROR', messageId: data.messageId, error: String((err && err.message) || err) }, '*');
+        }
+      );
+  });
 })();

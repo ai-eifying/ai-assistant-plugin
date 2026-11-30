@@ -1,5 +1,77 @@
 # Changelog
 
+## 2.0.3 — keyed storage, smaller prompt, endpoint guard
+
+- **Synced data is split into keyed entries.** Instead of reading and rewriting the whole
+  plugin blob on every turn, the plugin now uses `settings`, `conv-index` and one
+  `conv:<id>` entry per conversation: a turn writes a single conversation, and two devices
+  can no longer clobber unrelated conversations through last-writer-wins. The old
+  single-blob store is migrated once and then emptied. There is no API to delete a synced
+  key, so a deleted conversation is tombstoned with an empty value.
+- **The tool schema shrank from 11.0 KB to 7.8 KB (~29%).** Same 25 tools, terser
+  descriptions and fewer per-parameter texts; it is sent with every request.
+- **`get_tasks` costs less.** Notes are opt-in (`include_notes`), `limit` defaults to 100,
+  and the result is now `{ tasks, total }` so a truncated list is obvious. The context
+  snapshot caps projects and tags at 40 entries each.
+- **Custom endpoints are explained instead of failing silently.** A base URL whose host is
+  not in `allowedHosts` now shows an actionable message in Settings, on *Test* and at the
+  start of a turn, instead of a host-bridge error.
+- Tests: 117 offline assertions.
+
+## 2.0.2 — watchdog, stale reads, scheduled tasks, scrolling
+
+- **The idle watchdog no longer kills slow answers.** One fixed 90 s timer covered the
+  whole turn (up to 10 tool rounds) while a single host request may take 120 s, so a slow
+  model could be reported as a hung panel. It is now a 180 s idle timer that is re-armed
+  before every request and every tool call.
+- **Writes drop the read cache synchronously.** The 2 s read cache used to be invalidated
+  only by the `dataChanged` hook, which arrives over `postMessage` and could lose the race
+  against the next tool call of the same round (`complete_task` → `get_tasks` returned the
+  old list). Tools that change data now call `cacheDrop()` before returning.
+- **Scheduled tasks are reported honestly.** `dueDay` does not win against `dueWithTime`
+  or a reminder, and the API cannot clear those yet: `update_task` (`due_day`) and
+  `plan_tasks_for_today` now return a `warning` the model can relay, instead of claiming a
+  move that did not happen.
+- **Scrolling respects the reader.** The panel only follows new content when it is already
+  near the bottom (80 px); opening or switching a conversation still jumps to the newest
+  message.
+- Tests: 83 offline assertions.
+
+## 2.0.1 — aligned with the current plugin API
+
+Checked against the app's own docs (`docs/plugin-development.md`) and `@super-productivity/plugin-api`
+`types.ts`, and against the API surface SP 20.1.0 actually injects into an iframe.
+
+- **`plugin.js` is now the host-side controller.** It registers the *AI Assistant: open chat*
+  shortcut, keeps `currentTaskChange` state, and answers the panel's message round-trips
+  (`PLUGIN_MESSAGE`): secrets, tracked task, chat call.
+- **The API key moved to secret storage** (`setSecret`/`getSecret`/`deleteSecret`): local-only,
+  never synced, exported or backed up. A key left in the synced plugin data by an older
+  version is migrated on first start and removed from the blob. The panel never receives it.
+- **The chat call runs in `plugin.js`** through `PluginAPI.request` (`"http"` +
+  `allowedHosts`). A plain message round-trip is not bound by the iframe bridge's 30 s
+  API-call timeout, which cut off long answers; the old `bridgeChat` in the iframe is gone.
+  Streaming stays opt-in via a direct request with a 12 s deadline, then the bridge.
+- **Current task fields:** `getDayContext()` supplies the logical day (`todayStr`); “on
+  Today” is `dueDay === todayStr` — the legacy `plannedAt` field is gone from the code,
+  the tool schema and the filters. `addTask`/`updateTask` pass
+  `isIgnoreShortSyntax: true` for model-written titles.
+- **Current methods:** `startTracking()`/`stopTracking()` instead of `ToggleStart` +
+  `SetCurrentTask` dispatches, `reorderTasks()` instead of rewriting `project.taskIds`,
+  `showSnack()` instead of the `[Snack] Show` action, `getSelectedTask()` and
+  `getActiveWorkContext()` in the context snapshot.
+- **Hooks instead of monkey-patching:** `dataChanged` invalidates the read cache,
+  `dayChange` refreshes the day, `currentTaskChange` feeds the timer tools — so
+  `PluginAPI` is no longer wrapped.
+- `manifest.json`: `minSupVersion` 20.1.0, permission list reduced to what is used
+  (plus the secret methods), `hooks: [currentTaskChange, dataChanged, dayChange]`,
+  `uiKit: true`; `allowedHosts` and `dataSharing` kept consistent.
+- Settings: the key field is empty with a “saved on this device” hint and a
+  *Remove the saved key* action; **Test** now uses the same transport as the chat,
+  with the typed key, so it can be checked before saving.
+- Tests: 69 offline assertions (day helpers, secret bridge, host chat, param fallback,
+  HTTP error passthrough) and an e2e fake `plugin.js` for the browser harness.
+
 ## 1.9.4 — no more 12s probe by default
 
 `PluginAPI.request` (the host bridge) is now the default transport as soon as the host
