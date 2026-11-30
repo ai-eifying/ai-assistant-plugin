@@ -489,6 +489,16 @@ function sseResponse(chunks) {
   ok('watchdog allows a slow host request', /WATCHDOG_MS = 180000/.test(sendSrc), (sendSrc.match(/WATCHDOG_MS = \d+/) || [''])[0]);
   ok('watchdog is re-armed per round', (sendSrc.match(/touchWatchdog\(\)/g) || []).length >= 3);
 
+  // ---------- markup ----------
+  const divs = (html.match(/<div\b/g) || []).length;
+  const closes = (html.match(/<\/div>/g) || []).length;
+  eq('every <div> is closed', divs, closes);
+  const panelStart = html.indexOf('<div id="settings-overlay"');
+  const scriptStart = html.indexOf('<script>', panelStart);
+  const panelHtml = html.slice(panelStart, scriptStart);
+  ok('panel holds the save button', panelHtml.indexOf('settings-save') !== -1);
+  eq('panel div tags balanced', (panelHtml.match(/<div\b/g) || []).length, (panelHtml.match(/<\/div>/g) || []).length);
+
   console.log('PASS ' + pass + ' / FAIL ' + fails.length);
   fails.forEach((f) => console.log('  ✗ ' + f));
   process.exit(fails.length ? 1 : 0);

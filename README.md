@@ -142,7 +142,7 @@ The plugin uses the current plugin API (`docs/plugin-development.md`, `types.ts`
 ### Tests
 
 ```bash
-node tests/unit.test.js          # 147 assertions, no dependencies
+node tests/unit.test.js          # 150 assertions, no dependencies
 python3 tests/e2e/server.py 8765 # mock PluginAPI, mock plugin.js, mock OpenAI endpoint
 curl -s http://127.0.0.1:8765/index.html | head -3
 ```

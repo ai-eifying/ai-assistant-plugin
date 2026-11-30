@@ -173,7 +173,11 @@
     }
     .settings-overlay.hidden { display: none; }
     .settings-panel {
-      background: var(--chat-surface); border: 1px solid var(--chat-border);
+      /* Literal colour underneath the theme token: if a host hands us an empty
+         custom property the gradient drops out and the panel stays opaque. */
+      background-color: #1b2130;
+      background-image: linear-gradient(var(--chat-surface, transparent), var(--chat-surface, transparent));
+      border: 1px solid; border-color: var(--chat-border, rgba(255,255,255,0.08));
       border-radius: 12px; padding: 20px; width: 90%; max-width: 360px;
       max-height: 80vh; overflow-y: auto;
     }
@@ -324,7 +328,6 @@
       <div class="settings-field">
         <label>Max Tokens</label>
         <input type="number" id="cfg-maxTokens" placeholder="4096" min="256" max="16384" />
-      </div>
       </div>
       <div class="settings-field">
         <label>Temperature</label>

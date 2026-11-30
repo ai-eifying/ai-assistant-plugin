@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.1 — the settings panel renders again
+
+- **Fixed a broken modal introduced in 2.1.0.** Adding the provider field left one extra
+  `</div>`, which closed `.settings-panel` early: the remaining fields became siblings in
+  the overlay's row flex container, the panel was squeezed to a sliver, and it read as a
+  transparent box with no text. The markup is balanced again.
+- The panel now paints a literal dark colour underneath the theme gradient, so an empty
+  theme custom property can no longer make it see-through.
+- A markup check is part of the test run: unclosed or stray `div` tags fail the suite.
+
 ## 2.1.0 — Anthropic and Gemini support, with a model picker
 
 - **Three provider families instead of one.** Settings now has a *Provider* selector:

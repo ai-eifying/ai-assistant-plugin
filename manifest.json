@@ -2,7 +2,7 @@
   "name": "AI Assistant",
   "id": "ai-assistant",
   "manifestVersion": 1,
-  "version": "2.1.0",
+  "version": "2.1.1",
   "minSupVersion": "20.1.0",
   "description": "AI assistant for your tasks, projects and tags. Works with OpenAI-compatible APIs, Anthropic Claude and Google Gemini; the API key stays in device-only secret storage and requests go through the host HTTP bridge.",
   "author": "Community",
