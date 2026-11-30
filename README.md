@@ -26,10 +26,16 @@ list from the provider you pick.
 
 ## Installation
 
-1. Download the latest `ai-assistant-plugin.zip` from Releases
+1. Download `ai-assistant-plugin.zip` from [Releases](https://github.com/ai-eifying/ai-assistant-plugin/releases/latest)
 2. Open Super Productivity → Settings → Plugins → *Choose plugin file* (at the bottom of the list)
 3. Select the zip file and confirm the data-sharing notice
 4. Open the panel (plugin side panel, or the *AI Assistant: open chat* shortcut) and click ⚙️ to add your API key
+
+> Use the archive attached to a **Release**. The green *Code → Download ZIP* button produces a
+> folder-wrapped archive (`ai-assistant-plugin-master/manifest.json`, …); the installer needs
+> `manifest.json` at the **root** of the zip and otherwise fails with
+> *“Plugin manifest (manifest.json) not found in Zip File”*. Check any archive with
+> `unzip -l your.zip | head` — the four plugin files must be listed without a directory prefix.
 
 ## Configuration
 
