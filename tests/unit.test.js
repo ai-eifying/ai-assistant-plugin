@@ -388,6 +388,80 @@ function sseResponse(chunks) {
   const schemaBytes = JSON.stringify(sandbox.tools).length;
   ok('tool schema under 8 KB', schemaBytes < 8000, schemaBytes + ' bytes');
 
+  // ---------- providers ----------
+  sandbox.config = { provider: 'anthropic', model: 'claude-x', maxTokens: 100, baseUrl: 'https://api.anthropic.com/v1' };
+  eq('anthropic chat url', sandbox.chatUrl(), 'https://api.anthropic.com/v1/messages');
+  eq('anthropic models url', sandbox.modelsUrl(), 'https://api.anthropic.com/v1/models?limit=100');
+  eq('anthropic auth kind', sandbox.authKind(), 'x-api-key');
+  const aBody = sandbox.toAnthropicBody([
+    { role: 'system', content: 'SYS' },
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_tasks', arguments: '{"limit":1}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: '{"tasks":[]}' },
+    { role: 'tool', tool_call_id: 'c1', content: '{"tasks":[]}' },
+  ]);
+  eq('anthropic system prompt', aBody.system, 'SYS');
+  eq('anthropic tool_use block', aBody.messages[1].content[0].type, 'tool_use');
+  eq('anthropic tool_use input', aBody.messages[1].content[0].input.limit, 1);
+  eq('anthropic tool results merged into one turn', aBody.messages[2].content.length, 2);
+  eq('anthropic tool schema', !!aBody.tools[0].input_schema, true);
+  eq('anthropic max_tokens', aBody.max_tokens, 100);
+
+  sandbox.config = { provider: 'gemini', model: 'gemini-x', maxTokens: 100, baseUrl: 'https://generativelanguage.googleapis.com/v1beta' };
+  eq('gemini chat url', sandbox.chatUrl(), 'https://generativelanguage.googleapis.com/v1beta/models/gemini-x:generateContent');
+  eq('gemini auth kind', sandbox.authKind(), 'query');
+  const gBody = sandbox.toGeminiBody([
+    { role: 'system', content: 'SYS' },
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'get_tasks', arguments: '{"limit":1}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: '{"total":0,"tasks":[]}' },
+  ]);
+  eq('gemini system instruction', gBody.systemInstruction.parts[0].text, 'SYS');
+  eq('gemini functionCall name', gBody.contents[1].parts[0].functionCall.name, 'get_tasks');
+  eq('gemini functionResponse name', gBody.contents[2].parts[0].functionResponse.name, 'get_tasks');
+  eq('gemini functionResponse payload', gBody.contents[2].parts[0].functionResponse.response.total, 0);
+  eq('gemini declarations', !!gBody.tools[0].functionDeclarations, true);
+
+  sandbox.config = { provider: 'anthropic', model: 'x', maxTokens: 10 };
+  const an = sandbox.normalizeCompletion({ content: [{ type: 'text', text: 'Hi ' }, { type: 'tool_use', id: 't1', name: 'get_tasks', input: { a: 1 } }], stop_reason: 'tool_use' });
+  eq('anthropic text', an.content, 'Hi ');
+  eq('anthropic call name', an.tool_calls[0].function.name, 'get_tasks');
+  eq('anthropic call arguments', an.tool_calls[0].function.arguments, '{"a":1}');
+  eq('anthropic finish reason', an.finish, 'tool_use');
+
+  sandbox.config = { provider: 'gemini', model: 'x', maxTokens: 10 };
+  const gm = sandbox.normalizeCompletion({ candidates: [{ content: { parts: [{ text: 'Hi ' }, { functionCall: { name: 'get_tasks', args: { b: 2 } } }] }, finishReason: 'STOP' }] });
+  eq('gemini text', gm.content, 'Hi ');
+  eq('gemini call arguments', gm.tool_calls[0].function.arguments, '{"b":2}');
+  eq('gemini finish reason', gm.finish, 'STOP');
+
+  eq('openai style model ids', sandbox.extractModelIds({ data: [{ id: 'gpt-4o' }, { id: 'o3' }] }), ['gpt-4o', 'o3']);
+  eq('gemini model ids filter', sandbox.extractModelIds({ models: [
+    { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+  ] }), ['gemini-2.0-flash']);
+
+  // routing: the host message must carry the provider URL and auth scheme
+  sandbox.config = { provider: 'anthropic', model: 'claude-x', maxTokens: 100, baseUrl: 'https://api.anthropic.com/v1' };
+  const routed = [];
+  host.handler = async (m) => {
+    routed.push(m);
+    return { ok: true, data: { content: [{ type: 'text', text: 'from claude' }], stop_reason: 'end_turn' } };
+  };
+  const claude = await sandbox.chatCompletion([{ role: 'system', content: 'S' }, { role: 'user', content: 'hi' }], new AbortController().signal);
+  eq('anthropic answer', claude.content, 'from claude');
+  const lastSent = routed[routed.length - 1];
+  eq('anthropic routed url', lastSent.url, 'https://api.anthropic.com/v1/messages');
+  eq('anthropic routed auth', lastSent.auth, 'x-api-key');
+  eq('anthropic routed system', lastSent.body.system, 'S');
+
+  sandbox.host.ready = false;
+  let refused = false;
+  try { await sandbox.chatCompletion([{ role: 'user', content: 'x' }], new AbortController().signal); }
+  catch (e) { refused = /host script/.test(e.message); }
+  ok('non-openai provider needs the host script', refused);
+  sandbox.host.ready = true;
+
   // ---------- scroll behaviour ----------
   ok('isNearBottom without an element', sandbox.isNearBottom(null) === true);
   eq('isNearBottom at the bottom', sandbox.isNearBottom({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 }), true);

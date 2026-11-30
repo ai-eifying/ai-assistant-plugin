@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.0 — Anthropic and Gemini support, with a model picker
+
+- **Three provider families instead of one.** Settings now has a *Provider* selector:
+  OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, local servers), **Anthropic Claude** and
+  **Google Gemini**. Each gets its own request builder, response normaliser and auth scheme:
+  bearer header, `x-api-key` + `anthropic-version`, or the key as a query parameter. All three go
+  through the same host bridge, so the key still never enters the panel.
+- **Conversion layer in the panel:** OpenAI-style history is translated per request — Anthropic gets
+  a top-level `system`, `tool_use`/`tool_result` blocks and merged same-role turns; Gemini gets
+  `contents` with `functionCall`/`functionResponse` parts and `systemInstruction`. Responses are
+  normalised back into the internal `{ content, tool_calls }` shape, so the tool loop is unchanged.
+- **Model picker:** *Load the model list* calls the provider's `/models` through the host bridge
+  (`GET`), fills a datalist on the model field, and filters Gemini models to those that support
+  `generateContent`.
+- **Streaming stays OpenAI-only** and the stream switches are disabled for the other providers;
+  Anthropic and Gemini always use the bridge (whole response).
+- `manifest.json`: `allowedHosts`/`dataSharing` now include `api.anthropic.com` and
+  `generativelanguage.googleapis.com`.
+- Settings fixes: provider defaults replace the base URL when switching, the malformed *Max Tokens*
+  field is closed again, and *Test* runs against the provider selected in the dialog.
+- Tests: 147 offline assertions (provider bodies, response normalisers, model-id extraction, routing).
+
 ## 2.0.3 — keyed storage, smaller prompt, endpoint guard
 
 - **Synced data is split into keyed entries.** Instead of reading and rewriting the whole

@@ -48,6 +48,25 @@
     return { ok: false, status: m ? parseInt(m[1], 10) : null, message: msg };
   }
 
+  // Each provider authenticates differently: OpenAI-compatible APIs use a bearer
+  // header, Anthropic an x-api-key header plus a version header, Gemini a query
+  // parameter. The key never leaves this file.
+  function withAuth(url, headers, kind, key) {
+    if (!key) {
+      return { error: { ok: false, status: 401, code: 'no-key', message: 'No API key saved on this device.' } };
+    }
+    if (kind === 'x-api-key') {
+      headers['x-api-key'] = key;
+      headers['anthropic-version'] = '2023-06-01';
+      headers['anthropic-dangerous-direct-browser-access'] = 'true';
+    } else if (kind === 'query') {
+      url = url + (url.indexOf('?') === -1 ? '?' : '&') + 'key=' + encodeURIComponent(key);
+    } else {
+      headers['Authorization'] = 'Bearer ' + key;
+    }
+    return { url: url, headers: headers };
+  }
+
   var handlers = {
     'secret:get': function () {
       return api()
@@ -88,17 +107,18 @@
       var p = api();
       var url = message && message.url;
       if (!url) throw new Error('chat:complete needs a url');
-      return p.getSecret(SECRET_KEY).then(function (key) {
-        if (!key) {
-          return { ok: false, status: 401, code: 'no-key', message: 'No API key saved on this device.' };
-        }
+      return p.getSecret(SECRET_KEY).then(function (stored) {
+        var prepared = withAuth(
+          url,
+          Object.assign({ 'Content-Type': 'application/json' }, (message && message.headers) || {}),
+          (message && message.auth) || 'bearer',
+          message && message.key ? String(message.key) : stored,
+        );
+        if (prepared.error) return prepared.error;
         return p
-          .request(url, {
+          .request(prepared.url, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: 'Bearer ' + key,
-            },
+            headers: prepared.headers,
             body: message.body || {},
             timeout: message.timeoutMs || DEFAULT_TIMEOUT_MS,
           })
@@ -110,6 +130,34 @@
               return errorInfo(e);
             },
           );
+      });
+    },
+
+    // The model picker: GET /models per provider, same auth scheme as the chat call.
+    'models:list': function (message) {
+      var p = api();
+      var url = message && message.url;
+      if (!url) throw new Error('models:list needs a url');
+      return p.getSecret(SECRET_KEY).then(function (stored) {
+        var prepared = withAuth(
+          url,
+          Object.assign({}, (message && message.headers) || {}),
+          (message && message.auth) || 'bearer',
+          message && message.key ? String(message.key) : stored,
+        );
+        if (prepared.error) return prepared.error;
+        return p.request(prepared.url, {
+          method: 'GET',
+          headers: prepared.headers,
+          timeout: message.timeoutMs || 20000,
+        }).then(
+          function (data) {
+            return { ok: true, data: data };
+          },
+          function (e) {
+            return errorInfo(e);
+          },
+        );
       });
     },
   };

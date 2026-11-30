@@ -2,9 +2,9 @@
   "name": "AI Assistant",
   "id": "ai-assistant",
   "manifestVersion": 1,
-  "version": "2.0.3",
+  "version": "2.1.0",
   "minSupVersion": "20.1.0",
-  "description": "OpenAI-compatible AI assistant that manages your tasks, projects and tags. The API key is kept in local secret storage and requests run through the host HTTP bridge, so the key is never synced or exported.",
+  "description": "AI assistant for your tasks, projects and tags. Works with OpenAI-compatible APIs, Anthropic Claude and Google Gemini; the API key stays in device-only secret storage and requests go through the host HTTP bridge.",
   "author": "Community",
   "hooks": [
     "currentTaskChange",
@@ -46,18 +46,22 @@
   "uiKit": true,
   "icon": "icon.svg",
   "allowedHosts": [
+    "api.anthropic.com",
     "api.deepseek.com",
     "api.openai.com",
+    "generativelanguage.googleapis.com",
     "openrouter.ai",
     "localhost",
     "127.0.0.1"
   ],
   "dataSharing": [
     {
-      "recipient": "The AI provider you configure (OpenAI-compatible API)",
+      "recipient": "The AI provider you configure (OpenAI-compatible, Anthropic or Google)",
       "hosts": [
+        "api.anthropic.com",
         "api.deepseek.com",
         "api.openai.com",
+        "generativelanguage.googleapis.com",
         "openrouter.ai",
         "localhost",
         "127.0.0.1"

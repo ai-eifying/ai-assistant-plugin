@@ -110,9 +110,15 @@
     if (type === 'panel:open') return Promise.resolve(true);
     if (type === 'chat:complete') {
       var key = message.key || window.__secrets[SECRET_KEY] || '';
-      return fetch(message.url, {
+      var auth = message.auth || 'bearer';
+      var headers = { 'Content-Type': 'application/json' };
+      var url = message.url;
+      if (auth === 'x-api-key') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; }
+      else if (auth === 'query') { url += (url.indexOf('?') === -1 ? '?' : '&') + 'key=' + encodeURIComponent(key); }
+      else { headers['Authorization'] = 'Bearer ' + key; }
+      return fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+        headers: headers,
         body: JSON.stringify(message.body)
       }).then(function (resp) {
         return resp.text().then(function (text) {
@@ -120,6 +126,9 @@
           return { ok: true, data: JSON.parse(text) };
         });
       });
+    }
+    if (type === 'models:list') {
+      return Promise.resolve({ ok: true, data: { data: [{ id: 'mock-model' }, { id: 'mock-model-mini' }] } });
     }
     throw new Error('Unknown message type: ' + type);
   }

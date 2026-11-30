@@ -1,6 +1,8 @@
 # AI Assistant Plugin for Super Productivity
 
-An OpenAI-powered AI assistant plugin that lets you manage tasks, projects, and tags via natural language chat.
+An AI assistant plugin for Super Productivity. Chat with a model to manage tasks, projects and tags.
+Works with **OpenAI-compatible APIs**, **Anthropic Claude** and **Google Gemini**, and loads the model
+list from the provider you pick.
 
 ## Features
 
@@ -18,7 +20,9 @@ An OpenAI-powered AI assistant plugin that lets you manage tasks, projects, and 
 - 🛑 Stop button — cancel a running request at any time
 - 🔁 Automatic retry on 429/5xx with `Retry-After` support, plus `max_completion_tokens` compatibility for newer models
 - 💬 Multiple conversations with a dropdown selector
-- ⚙️ Configurable: base URL, model, max tokens, temperature, streaming
+- 🔌 Three provider families: OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, local), Anthropic, Google Gemini
+- 📋 Model picker: pulls the provider's live model list into the field
+- ⚙️ Configurable: provider, base URL, model, max tokens, temperature, streaming
 
 ## Installation
 
@@ -33,9 +37,10 @@ Click the ⚙️ button in the top-right corner of the plugin panel:
 
 | Field | Default | Description |
 |-------|---------|-------------|
+| Provider | OpenAI-compatible | OpenAI-compatible / Anthropic Claude / Google Gemini. Claude and Gemini always use the host bridge, so they do not stream |
 | API Key | *(required)* | Your OpenAI-compatible API key. Kept in the app's device-only secret store; the panel never receives it |
 | Base URL | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
-| Model | `gpt-4o` | Model name |
+| Model | `gpt-4o` | Model id; the *Load the model list* link fills it from the provider |
 | Max Tokens | `4096` | Max response tokens |
 | Temperature | `0.7` | Response creativity (0-2), omitted when left empty |
 | Stream answers | off | Needs a direct request from the panel; on Android that can stall, so the turn falls back to the host bridge after ~12 s |
@@ -95,6 +100,10 @@ The plugin uses the current plugin API (`docs/plugin-development.md`, `types.ts`
 - **Streaming stays opt-in.** Only a direct `fetch` can stream; in the Android app the
   WebView can stall one before the response headers, so it is raced against a 12 s
   deadline and the turn continues through the bridge. The config remembers the result.
+- **One request builder per provider.** OpenAI-compatible calls post to `/chat/completions` with a
+  bearer token; Anthropic posts to `/messages` with `x-api-key` + `anthropic-version` and blocks for
+  tool use/results; Gemini posts to `/models/<model>:generateContent` with the key in the query string
+  and `functionCall`/`functionResponse` parts. The panel builds the body, `plugin.js` adds the key.
 - **Custom endpoints must be declared.** A base URL whose host is not in
   `allowedHosts` cannot be reached through the host bridge; the plugin says so in Settings
   and refuses the turn instead of failing with an opaque error. Add the host to
@@ -133,7 +142,7 @@ The plugin uses the current plugin API (`docs/plugin-development.md`, `types.ts`
 ### Tests
 
 ```bash
-node tests/unit.test.js          # 117 assertions, no dependencies
+node tests/unit.test.js          # 147 assertions, no dependencies
 python3 tests/e2e/server.py 8765 # mock PluginAPI, mock plugin.js, mock OpenAI endpoint
 curl -s http://127.0.0.1:8765/index.html | head -3
 ```

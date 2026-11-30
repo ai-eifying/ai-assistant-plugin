@@ -296,6 +296,15 @@
     <div class="settings-panel">
       <h3>⚙️ AI Assistant Settings</h3>
       <div class="settings-field">
+        <label>Provider</label>
+        <select id="cfg-provider">
+          <option value="openai">OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, local)</option>
+          <option value="anthropic">Anthropic Claude</option>
+          <option value="gemini">Google Gemini</option>
+        </select>
+        <div class="model-info">Claude and Gemini always use the host bridge, so they do not stream.</div>
+      </div>
+      <div class="settings-field">
         <label>API Key *</label>
         <input type="password" id="cfg-apiKey" placeholder="sk-..." autocomplete="off" />
         <div class="model-info" id="cfg-apiKey-hint">Kept in this device's secret storage — never synced, exported or backed up.</div>
@@ -304,15 +313,18 @@
       <div class="settings-field">
         <label>Base URL</label>
         <input type="text" id="cfg-baseUrl" placeholder="https://api.openai.com/v1" />
-        <div class="model-info">OpenAI-compatible endpoint (include /v1 if needed)</div>
+        <div class="model-info" id="cfg-baseUrl-hint">OpenAI-compatible endpoint (include /v1 if needed)</div>
       </div>
       <div class="settings-field">
         <label>Model</label>
-        <input type="text" id="cfg-model" placeholder="gpt-4o" />
+        <input type="text" id="cfg-model" list="cfg-model-options" placeholder="gpt-4o" />
+        <datalist id="cfg-model-options"></datalist>
+        <button type="button" id="cfg-fetch-models" class="link-btn">Load the model list from the provider</button>
       </div>
       <div class="settings-field">
         <label>Max Tokens</label>
         <input type="number" id="cfg-maxTokens" placeholder="4096" min="256" max="16384" />
+      </div>
       </div>
       <div class="settings-field">
         <label>Temperature</label>
@@ -891,14 +903,95 @@
     }
 
     // ==================== SETTINGS UI ====================
+    var PROVIDER_MODEL_PLACEHOLDER = { openai: 'gpt-4o', anthropic: 'claude-…', gemini: 'gemini-…' };
+
+    function fillModelOptions(ids) {
+      var list = document.getElementById('cfg-model-options');
+      if (!list) return;
+      list.innerHTML = '';
+      for (var i = 0; i < ids.length; i++) {
+        var opt = document.createElement('option');
+        opt.value = ids[i];
+        list.appendChild(opt);
+      }
+    }
+
+    // Keeps the URL/model hints in step with the selected provider. With
+    // keepValues the fields are left alone (opening the dialog), otherwise the
+    // provider defaults replace them (switching the provider).
+    function syncProviderForm(provider, keepValues) {
+      var defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.openai;
+      var baseInput = document.getElementById('cfg-baseUrl');
+      var modelInput = document.getElementById('cfg-model');
+      var hint = document.getElementById('cfg-baseUrl-hint');
+      if (!keepValues) {
+        baseInput.value = defaults.baseUrl;
+        modelInput.value = '';
+        fillModelOptions([]);
+      }
+      baseInput.placeholder = defaults.baseUrl;
+      modelInput.placeholder = PROVIDER_MODEL_PLACEHOLDER[provider] || 'model id';
+      // Streaming is implemented for the OpenAI-compatible protocol only.
+      var streamBox = document.getElementById('cfg-stream');
+      var fetchBox = document.getElementById('cfg-prefer-fetch');
+      if (streamBox) streamBox.disabled = provider !== 'openai';
+      if (fetchBox) fetchBox.disabled = provider !== 'openai';
+      if (hint) {
+        hint.textContent = provider === 'openai'
+          ? 'OpenAI-compatible endpoint (include /v1 if needed)'
+          : provider === 'anthropic'
+            ? 'Anthropic base URL — the chat call goes to /messages'
+            : 'Gemini base URL — the chat call goes to /models/<model>:generateContent';
+      }
+    }
+
+    async function loadModelList() {
+      var statusEl = document.getElementById('test-status');
+      var provider = document.getElementById('cfg-provider').value || 'openai';
+      var baseUrl = document.getElementById('cfg-baseUrl').value.trim() || defaultBaseUrl(provider);
+      var hostWarn = endpointHostWarning(baseUrl);
+      if (hostWarn) {
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = hostWarn;
+        return;
+      }
+      if (!host.ready) {
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = 'The plugin host script is missing; reinstall the plugin.';
+        return;
+      }
+      var saved = config;
+      config = Object.assign({}, config || {}, { provider: provider, baseUrl: baseUrl });
+      statusEl.style.color = 'var(--chat-text-muted)';
+      statusEl.textContent = 'Loading the model list…';
+      try {
+        var res = await hostCall({ type: 'models:list', url: modelsUrl(), auth: authKind() }, 30000);
+        if (!res || !res.ok) throw new Error((res && res.message) || 'The provider did not answer');
+        var ids = extractModelIds(res.data);
+        if (!ids.length) throw new Error('The provider returned an empty list');
+        fillModelOptions(ids);
+        statusEl.style.color = 'var(--chat-accent)';
+        statusEl.textContent = ids.length + ' models loaded — pick one in the field above.';
+      } catch (e) {
+        statusEl.style.color = 'var(--chat-warn)';
+        statusEl.textContent = 'Could not load models: ' + (e && e.message ? e.message : e);
+      } finally {
+        config = saved;
+      }
+    }
+
     function openSettings() {
+      var providerSel = document.getElementById('cfg-provider');
+      if (providerSel) providerSel.value = providerId();
       var keyInput = document.getElementById('cfg-apiKey');
       keyInput.value = '';
       keyInput.placeholder = hasKey() ? 'Saved on this device — enter a new key to replace it' : 'sk-...';
       var removeBtn = document.getElementById('cfg-key-remove');
       if (removeBtn) removeBtn.classList.toggle('hidden', !hasApiKey);
-      document.getElementById('cfg-baseUrl').value = (config && config.baseUrl) || 'https://api.openai.com/v1';
-      document.getElementById('cfg-model').value = (config && config.model) || 'gpt-4o';
+      syncProviderForm(providerId(), true);
+      var defaults = providerDefaults();
+      document.getElementById('cfg-baseUrl').value = (config && config.baseUrl) || defaults.baseUrl;
+      document.getElementById('cfg-model').value = (config && config.model) || defaults.model || '';
       document.getElementById('cfg-maxTokens').value = (config && config.maxTokens) || 4096;
       document.getElementById('cfg-temperature').value = (config && config.temperature !== undefined) ? config.temperature : 0.7;
       document.getElementById('cfg-stream').checked = !config || config.stream !== false;
@@ -914,9 +1007,11 @@
 
     async function doSaveSettings() {
       var typedKey = document.getElementById('cfg-apiKey').value.trim();
+      var provider = document.getElementById('cfg-provider').value || 'openai';
       var cfg = {
-        baseUrl: document.getElementById('cfg-baseUrl').value.trim() || 'https://api.openai.com/v1',
-        model: document.getElementById('cfg-model').value.trim() || 'gpt-4o',
+        provider: provider,
+        baseUrl: document.getElementById('cfg-baseUrl').value.trim() || defaultBaseUrl(provider),
+        model: document.getElementById('cfg-model').value.trim(),
         maxTokens: parseInt(document.getElementById('cfg-maxTokens').value) || 4096,
         temperature: parseFloat(document.getElementById('cfg-temperature').value),
         stream: document.getElementById('cfg-stream').checked,
@@ -987,10 +1082,11 @@
 
     async function testConnection() {
       var statusEl = document.getElementById('test-status');
-      // Test the URL as typed, not the one that is saved.
-      var baseUrl = (document.getElementById('cfg-baseUrl').value.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      // Test the values as typed, not the ones that are saved.
+      var provider = document.getElementById('cfg-provider').value || 'openai';
       var typed = document.getElementById('cfg-apiKey').value.trim();
-      var model = document.getElementById('cfg-model').value.trim() || 'gpt-4o';
+      var baseUrl = document.getElementById('cfg-baseUrl').value.trim() || defaultBaseUrl(provider);
+      var model = document.getElementById('cfg-model').value.trim() || (PROVIDER_DEFAULTS[provider] || {}).model || '';
       var hostWarn = endpointHostWarning(baseUrl);
       if (hostWarn) {
         statusEl.style.color = 'var(--chat-warn)';
@@ -1003,24 +1099,35 @@
         return;
       }
       statusEl.style.color = 'var(--chat-text-muted)';
-      statusEl.textContent = 'Testing...';
-      var body = {
-        model: model,
-        messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 1
-      };
+      statusEl.textContent = 'Testing ' + provider + '…';
+
+      var saved = config;
+      config = Object.assign({}, config || {}, {
+        provider: provider,
+        baseUrl: baseUrl.replace(/\/+$/, ''),
+        model: model
+      });
       try {
+        var body;
+        if (provider === 'anthropic') {
+          body = { model: model, max_tokens: 1, messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }] };
+        } else if (provider === 'gemini') {
+          body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 1 } };
+        } else {
+          body = { model: model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 };
+        }
         if (host.ready) {
           var res = await hostCall({
             type: 'chat:complete',
-            url: baseUrl + '/chat/completions',
+            url: chatUrl(),
             body: body,
+            auth: authKind(),
             timeoutMs: 30000,
             key: typed || undefined,
           }, 45000);
           if (!res || !res.ok) throw new Error((res && res.message) || 'Request failed');
-        } else {
-          var resp = await fetch(baseUrl + '/chat/completions', {
+        } else if (provider === 'openai') {
+          var resp = await fetch(chatUrl(), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (typed || await keyForDirectFetch()) },
             body: JSON.stringify(body)
@@ -1030,12 +1137,16 @@
             try { text = await resp.text(); } catch (e) {}
             throw new Error('HTTP ' + resp.status + ' ' + String(text).slice(0, 120));
           }
+        } else {
+          throw new Error('The plugin host script is missing; reinstall the plugin.');
         }
         statusEl.style.color = 'var(--chat-accent)';
-        statusEl.textContent = 'OK - endpoint reachable (' + model + ')';
+        statusEl.textContent = 'OK — ' + provider + ' reachable (' + model + ')';
       } catch (e) {
         statusEl.style.color = 'var(--chat-warn)';
         statusEl.textContent = 'Failed: ' + (e && e.message ? e.message : String(e));
+      } finally {
+        config = saved;
       }
     }
 
@@ -1572,16 +1683,37 @@
       } catch(e) { return '{"error":"'+e.message+'"}'; }
     }
 
-    // ==================== OPENAI API ====================
+    // ==================== PROVIDERS & API ====================
     function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
+    var PROVIDER_DEFAULTS = {
+      openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o', auth: 'bearer' },
+      anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: '', auth: 'x-api-key' },
+      gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: '', auth: 'query' },
+    };
+
+    function providerId() {
+      var id = config && config.provider;
+      return PROVIDER_DEFAULTS[id] ? id : 'openai';
+    }
+
+    function providerDefaults() { return PROVIDER_DEFAULTS[providerId()]; }
+
+    function defaultBaseUrl(provider) {
+      return (PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.openai).baseUrl;
+    }
+
     function normalizeBaseUrl() {
-      return (config && config.baseUrl ? config.baseUrl : 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+      var fallback = defaultBaseUrl(providerId());
+      return (config && config.baseUrl ? config.baseUrl : fallback).trim().replace(/\/+$/, '');
     }
 
     // Mirrors manifest.allowedHosts. The host bridge fails closed for any other
     // host, and its error is not actionable on its own.
-    var ALLOWED_HOSTS = ['api.deepseek.com', 'api.openai.com', 'openrouter.ai', 'localhost', '127.0.0.1'];
+    var ALLOWED_HOSTS = [
+      'api.anthropic.com', 'api.deepseek.com', 'api.openai.com',
+      'generativelanguage.googleapis.com', 'openrouter.ai', 'localhost', '127.0.0.1'
+    ];
 
     function endpointHostWarning(url) {
       var host = '';
@@ -1595,18 +1727,230 @@
         'in manifest.json and reinstall the plugin.';
     }
 
-    function buildRequestBody(payload) {
+    function chatUrl() {
+      var base = normalizeBaseUrl();
+      var provider = providerId();
+      if (provider === 'anthropic') return base + '/messages';
+      if (provider === 'gemini') return base + '/models/' + encodeURIComponent((config && config.model) || '') + ':generateContent';
+      return base + '/chat/completions';
+    }
+
+    function modelsUrl() {
+      var base = normalizeBaseUrl();
+      var provider = providerId();
+      if (provider === 'anthropic') return base + '/models?limit=100';
+      if (provider === 'gemini') return base + '/models?pageSize=200';
+      return base + '/models';
+    }
+
+    function authKind() { return providerDefaults().auth; }
+
+    function generationOptions() {
+      var opts = {
+        model: (config && config.model) || providerDefaults().model,
+        maxTokens: (config && config.maxTokens) || 4096
+      };
+      if (config && config.temperature !== undefined && config.temperature !== null && !isNaN(config.temperature)) {
+        opts.temperature = config.temperature;
+      }
+      return opts;
+    }
+
+    // ---------- OpenAI-compatible ----------
+    function toOpenAIBody(messages) {
+      var opts = generationOptions();
       var body = {
-        model: config.model || 'gpt-4o',
-        messages: payload,
+        model: opts.model,
+        messages: messages,
         tools: tools,
         tool_choice: 'auto',
-        max_tokens: config.maxTokens || 4096
+        max_tokens: opts.maxTokens
       };
-      if (config.temperature !== undefined && config.temperature !== null && !isNaN(config.temperature)) {
-        body.temperature = config.temperature;
+      if (opts.temperature !== undefined) body.temperature = opts.temperature;
+      return body;
+    }
+
+    // ---------- Anthropic ----------
+    // Tools live in blocks, the system prompt is top-level, and tool results are
+    // user blocks; the API wants alternating roles, so merge equal neighbours.
+    function mergeSameRole(list) {
+      var out = [];
+      for (var i = 0; i < list.length; i++) {
+        var last = out[out.length - 1];
+        if (last && last.role === list[i].role) last.content = last.content.concat(list[i].content);
+        else out.push({ role: list[i].role, content: list[i].content.slice() });
+      }
+      return out;
+    }
+
+    function toAnthropicBody(messages) {
+      var opts = generationOptions();
+      var system = '';
+      var turns = [];
+      for (var i = 0; i < messages.length; i++) {
+        var m = messages[i];
+        if (m.role === 'system') {
+          system += (system ? '\n\n' : '') + String(m.content || '');
+        } else if (m.role === 'user') {
+          turns.push({ role: 'user', content: [{ type: 'text', text: String(m.content || '') }] });
+        } else if (m.role === 'assistant') {
+          var blocks = [];
+          if (m.content) blocks.push({ type: 'text', text: String(m.content) });
+          var calls = m.tool_calls || [];
+          for (var c = 0; c < calls.length; c++) {
+            var input = {};
+            try { input = JSON.parse(calls[c].function.arguments || '{}') || {}; } catch (e) { input = {}; }
+            blocks.push({ type: 'tool_use', id: calls[c].id, name: calls[c].function.name, input: input });
+          }
+          if (blocks.length) turns.push({ role: 'assistant', content: blocks });
+        } else if (m.role === 'tool') {
+          turns.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: m.tool_call_id, content: String(m.content || '') }] });
+        }
+      }
+      var body = { model: opts.model, max_tokens: opts.maxTokens, messages: mergeSameRole(turns) };
+      if (system) body.system = system;
+      if (opts.temperature !== undefined) body.temperature = opts.temperature;
+      if (tools && tools.length) {
+        body.tools = tools.map(function (t) {
+          return { name: t.function.name, description: t.function.description, input_schema: t.function.parameters };
+        });
       }
       return body;
+    }
+
+    // ---------- Gemini ----------
+    // contents use user/model roles, calls and results are parts, and a tool
+    // result needs the function name, so keep a map from call id to name.
+    function toGeminiBody(messages) {
+      var opts = generationOptions();
+      var system = '';
+      var contents = [];
+      var namesById = {};
+      for (var i = 0; i < messages.length; i++) {
+        var m = messages[i];
+        if (m.role === 'system') {
+          system += (system ? '\n\n' : '') + String(m.content || '');
+        } else if (m.role === 'user') {
+          contents.push({ role: 'user', parts: [{ text: String(m.content || '') }] });
+        } else if (m.role === 'assistant') {
+          var parts = [];
+          if (m.content) parts.push({ text: String(m.content) });
+          var calls = m.tool_calls || [];
+          for (var c = 0; c < calls.length; c++) {
+            var args = {};
+            try { args = JSON.parse(calls[c].function.arguments || '{}') || {}; } catch (e) { args = {}; }
+            namesById[calls[c].id] = calls[c].function.name;
+            parts.push({ functionCall: { name: calls[c].function.name, args: args } });
+          }
+          if (parts.length) contents.push({ role: 'model', parts: parts });
+        } else if (m.role === 'tool') {
+          var payload = null;
+          try { payload = JSON.parse(m.content); } catch (e) { payload = null; }
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            payload = { content: String(m.content || '') };
+          }
+          contents.push({
+            role: 'user',
+            parts: [{ functionResponse: { name: namesById[m.tool_call_id] || 'tool', response: payload } }]
+          });
+        }
+      }
+      var body = { contents: contents, generationConfig: { maxOutputTokens: opts.maxTokens } };
+      if (opts.temperature !== undefined) body.generationConfig.temperature = opts.temperature;
+      if (system) body.systemInstruction = { parts: [{ text: system }] };
+      if (tools && tools.length) {
+        body.tools = [{ functionDeclarations: tools.map(function (t) {
+          return { name: t.function.name, description: t.function.description, parameters: t.function.parameters };
+        }) }];
+      }
+      return body;
+    }
+
+    function buildRequestBody(payload) {
+      if (providerId() === 'anthropic') return toAnthropicBody(payload);
+      if (providerId() === 'gemini') return toGeminiBody(payload);
+      return toOpenAIBody(payload);
+    }
+
+    // ---------- Responses ----------
+    function normalizeCompletion(data) {
+      if (providerId() === 'anthropic') return normalizeAnthropicCompletion(data);
+      if (providerId() === 'gemini') return normalizeGeminiCompletion(data);
+      return normalizeOpenAICompletion(data);
+    }
+
+    function normalizeOpenAICompletion(data) {
+      if (data && data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+      var choice = data && data.choices && data.choices[0];
+      if (!choice) throw new Error('The model returned no choices');
+      var m = choice.message || {};
+      return {
+        content: m.content || '',
+        reasoning_content: m.reasoning_content || m.reasoning || null,
+        tool_calls: (m.tool_calls && m.tool_calls.length) ? m.tool_calls : null,
+        finish: choice.finish_reason || null
+      };
+    }
+
+    function normalizeAnthropicCompletion(data) {
+      if (data && data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+      var blocks = (data && data.content) || [];
+      if (!blocks.length) throw new Error('The model returned no content');
+      var text = '';
+      var calls = [];
+      for (var i = 0; i < blocks.length; i++) {
+        var b = blocks[i] || {};
+        if (b.type === 'text') text += b.text || '';
+        else if (b.type === 'tool_use') {
+          calls.push({
+            id: b.id || ('call_' + i),
+            type: 'function',
+            function: { name: b.name, arguments: JSON.stringify(b.input || {}) }
+          });
+        }
+      }
+      return { content: text, reasoning_content: null, tool_calls: calls.length ? calls : null, finish: data.stop_reason || null };
+    }
+
+    function normalizeGeminiCompletion(data) {
+      if (data && data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+      var cand = data && data.candidates && data.candidates[0];
+      if (!cand) throw new Error('The model returned no candidates');
+      var parts = (cand.content && cand.content.parts) || [];
+      var text = '';
+      var calls = [];
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i] || {};
+        if (typeof p.text === 'string') text += p.text;
+        if (p.functionCall) {
+          calls.push({
+            id: 'call_' + Date.now() + '_' + i,
+            type: 'function',
+            function: { name: p.functionCall.name, arguments: JSON.stringify(p.functionCall.args || {}) }
+          });
+        }
+      }
+      return { content: text, reasoning_content: null, tool_calls: calls.length ? calls : null, finish: cand.finishReason || null };
+    }
+
+    function extractModelIds(data) {
+      var ids = [];
+      if (!data) return ids;
+      var i;
+      if (Array.isArray(data.data)) {
+        for (i = 0; i < data.data.length; i++) {
+          if (data.data[i] && data.data[i].id) ids.push(String(data.data[i].id));
+        }
+      }
+      if (Array.isArray(data.models)) {
+        for (i = 0; i < data.models.length; i++) {
+          var m = data.models[i] || {};
+          var name = String(m.name || m.id || '').replace(/^models\//, '');
+          var methods = m.supportedGenerationMethods || m.supportedActions;
+          if (name && (!methods || methods.indexOf('generateContent') !== -1)) ids.push(name);
+        }
+      }
+      return ids;
     }
 
     // Diagnostics are rendered inside the panel: the host iframe console is
@@ -1623,17 +1967,20 @@
       stickToBottom(container, stick);
     }
 
+    // A direct request exists only to stream, which is implemented for the
+    // OpenAI-compatible protocol only.
     async function httpChat(body, signal) {
-      var baseUrl = normalizeBaseUrl();
+      var url = chatUrl();
       var apiKey = await keyForDirectFetch();
       if (!apiKey) throw new Error('No API key available for a direct request.');
       var lastErr = null;
       diagT0 = Date.now();
-      diag('POST(fetch) ' + baseUrl + '/chat/completions model=' + (body.model || '?') + ' stream=' + (body.stream ? 1 : 0) + ' msgs=' + (body.messages ? body.messages.length : 0));
+      diag('POST(fetch) ' + url + ' model=' + (body.model || '?') + ' stream=' + (body.stream ? 1 : 0) +
+        ' msgs=' + (body.messages ? body.messages.length : 0));
       for (var attempt = 1; attempt <= 3; attempt++) {
         var resp = null;
         try {
-          resp = await fetch(baseUrl + '/chat/completions', {
+          resp = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
             body: JSON.stringify(body),
@@ -1669,19 +2016,6 @@
         throw err;
       }
       throw lastErr || new Error('Request failed');
-    }
-
-    function normalizeCompletion(data) {
-      if (data && data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-      var choice = data && data.choices && data.choices[0];
-      if (!choice) throw new Error('The model returned no choices');
-      var m = choice.message || {};
-      return {
-        content: m.content || '',
-        reasoning_content: m.reasoning_content || m.reasoning || null,
-        tool_calls: (m.tool_calls && m.tool_calls.length) ? m.tool_calls : null,
-        finish: choice.finish_reason || null
-      };
     }
 
     async function readStream(resp) {
@@ -1779,14 +2113,19 @@
     // The chat call runs in plugin.js: the key never leaves secret storage and
     // the plain message round-trip is not bound by the iframe bridge's 30 s cap.
     async function hostChat(body, signal) {
-      var url = normalizeBaseUrl() + '/chat/completions';
+      var url = chatUrl();
       var plain = {};
       for (var k in body) plain[k] = body[k];
       delete plain.stream;
       diagT0 = Date.now();
-      diag('POST(host) ' + url + ' model=' + (plain.model || '?') +
-        ' msgs=' + (plain.messages ? plain.messages.length : 0));
-      var res = await hostCall({ type: 'chat:complete', url: url, body: plain, timeoutMs: 120000 });
+      diag('POST(host) ' + url + ' provider=' + providerId() + ' model=' + ((config && config.model) || '?'));
+      var res = await hostCall({
+        type: 'chat:complete',
+        url: url,
+        body: plain,
+        auth: authKind(),
+        timeoutMs: 120000
+      });
       if (res && res.ok) {
         diag('host answered in ' + (Date.now() - diagT0) + 'ms');
         return normalizeCompletion(res.data);
@@ -1822,7 +2161,7 @@
             await sleep(700 * tries);
             continue;
           }
-          if (e.status === 400 && !usedParamFallback) {
+          if (e.status === 400 && !usedParamFallback && providerId() === 'openai') {
             var retryBody = paramFallbackBody(attemptBody, String(e.message || ''));
             if (retryBody) { attemptBody = retryBody; usedParamFallback = true; continue; }
           }
@@ -1887,11 +2226,17 @@
     }
 
     function preferDirectFetch() {
+      // Only the OpenAI-compatible protocol streams; Anthropic and Gemini always
+      // go through the host bridge.
+      if (providerId() !== 'openai') return false;
       return config && (config.preferFetch === true || config.transport === 'fetch');
     }
 
     async function chatCompletion(payload, signal) {
       var body = buildRequestBody(payload);
+      if (!host.ready && providerId() !== 'openai') {
+        throw new Error('Anthropic and Gemini need the plugin host script. Reinstall the plugin.');
+      }
       if (preferDirectFetch()) {
         // Opt-in only: a direct request is the only path that can stream, but in
         // the Android app it can hang before the response headers.
@@ -1911,6 +2256,7 @@
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
           if (e && (e.status || /no API key/i.test(String(e.message || '')))) throw e;
+          if (providerId() !== 'openai') throw e;
           diag('host transport failed (' + (e && e.message ? e.message : e) + '), trying the direct network');
           return await viaFetch(body, signal, 15000);
         }
@@ -2347,6 +2693,13 @@
       document.getElementById('settings-test').addEventListener('click',testConnection);
       var keyRemove = document.getElementById('cfg-key-remove');
       if (keyRemove) keyRemove.addEventListener('click', function () { removeSavedKey(); });
+      var providerSel = document.getElementById('cfg-provider');
+      if (providerSel) providerSel.addEventListener('change', function () {
+        syncProviderForm(providerSel.value, false);
+        document.getElementById('test-status').textContent = '';
+      });
+      var fetchModelsBtn = document.getElementById('cfg-fetch-models');
+      if (fetchModelsBtn) fetchModelsBtn.addEventListener('click', loadModelList);
       window.addEventListener('beforeunload',function(){
         stopGeneration();
         if(saveTimer){ clearTimeout(saveTimer); saveTimer=null; saveConversations(); }
