@@ -498,6 +498,8 @@ function sseResponse(chunks) {
   const panelHtml = html.slice(panelStart, scriptStart);
   ok('panel holds the save button', panelHtml.indexOf('settings-save') !== -1);
   eq('panel div tags balanced', (panelHtml.match(/<div\b/g) || []).length, (panelHtml.match(/<\/div>/g) || []).length);
+  ok('model picker is not a native datalist', html.indexOf('<datalist id=') === -1 && html.indexOf('list="cfg-model-options"') === -1);
+  ok('model dropdown elements exist', html.indexOf('id="cfg-model-list"') !== -1 && html.indexOf('id="cfg-model-toggle"') !== -1);
 
   console.log('PASS ' + pass + ' / FAIL ' + fails.length);
   fails.forEach((f) => console.log('  ✗ ' + f));

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.2 — the model list is a real list
+
+- **The model picker no longer uses `<datalist>`.** Its popup is painted by the WebView rather
+  than by the page, and in the app it came out transparent, so the suggestion list looked empty.
+  It is now the plugin's own dropdown: a `▾` toggle next to the field, filtering as you type,
+  click an entry to fill the field, click outside or press Escape to close. It has its own opaque
+  dark surface, so it cannot inherit the theme's transparency.
+- The **Provider `<select>`** options also get explicit colours, so its native popup is not
+  see-through either.
+
 ## 2.1.1 — the settings panel renders again
 
 - **Fixed a broken modal introduced in 2.1.0.** Adding the provider field left one extra

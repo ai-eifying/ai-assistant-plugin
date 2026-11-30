@@ -197,6 +197,24 @@
     .btn-cancel { background: var(--chat-bg); color: var(--chat-text); border: 1px solid var(--chat-border) !important; }
     .btn-save { background: var(--chat-primary); color: #fff; }
     .model-info { font-size: 11px; color: var(--chat-text-muted); margin-top: 2px; }
+    .model-row { display: flex; gap: 6px; align-items: stretch; }
+    .model-row input { flex: 1; min-width: 0; }
+    .model-toggle {
+      background: #12161f; border: 1px solid #2c3548; color: #e8e8e8;
+      border-radius: 6px; padding: 0 10px; font-size: 12px; line-height: 1;
+      cursor: pointer; flex-shrink: 0;
+    }
+    .model-toggle:hover { background: #1b2130; }
+    .model-list {
+      list-style: none; margin: 6px 0 0; padding: 4px; max-height: 180px; overflow-y: auto;
+      background: #1b2130; border: 1px solid #2c3548; border-radius: 8px;
+    }
+    .model-list.hidden { display: none; }
+    .model-item { padding: 7px 8px; border-radius: 4px; font-size: 12px; color: #e8e8e8; cursor: pointer; }
+    .model-item:hover { background: rgba(255,255,255,0.08); }
+    .model-empty { padding: 7px 8px; font-size: 11px; color: #9aa4b2; }
+    /* Native popups (the Provider select) follow these instead of a transparent surface. */
+    .settings-field select option { background: #1b2130; color: #e8e8e8; }
     .link-btn {
       margin-top: 6px; background: none; border: none; padding: 0;
       color: var(--chat-primary); font-size: 11px; cursor: pointer; text-align: left;
@@ -321,8 +339,11 @@
       </div>
       <div class="settings-field">
         <label>Model</label>
-        <input type="text" id="cfg-model" list="cfg-model-options" placeholder="gpt-4o" />
-        <datalist id="cfg-model-options"></datalist>
+        <div class="model-row">
+          <input type="text" id="cfg-model" placeholder="gpt-4o" autocomplete="off" />
+          <button type="button" id="cfg-model-toggle" class="model-toggle" aria-label="Show the model list">▾</button>
+        </div>
+        <ul id="cfg-model-list" class="model-list hidden"></ul>
         <button type="button" id="cfg-fetch-models" class="link-btn">Load the model list from the provider</button>
       </div>
       <div class="settings-field">
@@ -908,15 +929,66 @@
     // ==================== SETTINGS UI ====================
     var PROVIDER_MODEL_PLACEHOLDER = { openai: 'gpt-4o', anthropic: 'claude-…', gemini: 'gemini-…' };
 
-    function fillModelOptions(ids) {
-      var list = document.getElementById('cfg-model-options');
+    // The model picker is a hand-rolled list: the native <datalist> popup is
+    // painted by the browser and comes out transparent in the app's WebView.
+    var modelIds = [];
+
+    function renderModelList(filter) {
+      var list = document.getElementById('cfg-model-list');
       if (!list) return;
       list.innerHTML = '';
-      for (var i = 0; i < ids.length; i++) {
-        var opt = document.createElement('option');
-        opt.value = ids[i];
-        list.appendChild(opt);
+      var needle = String(filter || '').trim().toLowerCase();
+      var shown = 0;
+      for (var i = 0; i < modelIds.length; i++) {
+        var id = modelIds[i];
+        if (needle && id.toLowerCase().indexOf(needle) === -1) continue;
+        var item = document.createElement('li');
+        item.className = 'model-item';
+        item.setAttribute('data-model', id);
+        item.textContent = id;
+        list.appendChild(item);
+        shown++;
       }
+      if (!shown) {
+        var empty = document.createElement('li');
+        empty.className = 'model-empty';
+        empty.textContent = modelIds.length ? 'No model matches.' : 'Load the model list first.';
+        list.appendChild(empty);
+      }
+    }
+
+    function isModelListOpen() {
+      var list = document.getElementById('cfg-model-list');
+      return !!list && !list.classList.contains('hidden');
+    }
+
+    function openModelList() {
+      var list = document.getElementById('cfg-model-list');
+      if (!list) return;
+      var input = document.getElementById('cfg-model');
+      renderModelList(input ? input.value : '');
+      list.classList.remove('hidden');
+    }
+
+    function closeModelList() {
+      var list = document.getElementById('cfg-model-list');
+      if (list) list.classList.add('hidden');
+    }
+
+    function toggleModelList() {
+      if (isModelListOpen()) closeModelList();
+      else openModelList();
+    }
+
+    function pickModel(id) {
+      var input = document.getElementById('cfg-model');
+      if (input) input.value = id;
+      closeModelList();
+    }
+
+    function setModelIds(ids) {
+      modelIds = ids || [];
+      renderModelList('');
     }
 
     // Keeps the URL/model hints in step with the selected provider. With
@@ -930,7 +1002,8 @@
       if (!keepValues) {
         baseInput.value = defaults.baseUrl;
         modelInput.value = '';
-        fillModelOptions([]);
+        setModelIds([]);
+        closeModelList();
       }
       baseInput.placeholder = defaults.baseUrl;
       modelInput.placeholder = PROVIDER_MODEL_PLACEHOLDER[provider] || 'model id';
@@ -972,9 +1045,10 @@
         if (!res || !res.ok) throw new Error((res && res.message) || 'The provider did not answer');
         var ids = extractModelIds(res.data);
         if (!ids.length) throw new Error('The provider returned an empty list');
-        fillModelOptions(ids);
+        setModelIds(ids);
+        openModelList();
         statusEl.style.color = 'var(--chat-accent)';
-        statusEl.textContent = ids.length + ' models loaded — pick one in the field above.';
+        statusEl.textContent = ids.length + ' models loaded — pick one from the list.';
       } catch (e) {
         statusEl.style.color = 'var(--chat-warn)';
         statusEl.textContent = 'Could not load models: ' + (e && e.message ? e.message : e);
@@ -1001,10 +1075,12 @@
       document.getElementById('cfg-debug').checked = !config || config.debug !== false;
       document.getElementById('cfg-prefer-fetch').checked = !!(config && (config.preferFetch === true || config.transport === 'fetch'));
       document.getElementById('test-status').textContent = '';
+      closeModelList();
       document.getElementById('settings-overlay').classList.remove('hidden');
     }
 
     function closeSettings() {
+      closeModelList();
       document.getElementById('settings-overlay').classList.add('hidden');
     }
 
@@ -2703,6 +2779,33 @@
       });
       var fetchModelsBtn = document.getElementById('cfg-fetch-models');
       if (fetchModelsBtn) fetchModelsBtn.addEventListener('click', loadModelList);
+      var modelToggle = document.getElementById('cfg-model-toggle');
+      if (modelToggle) modelToggle.addEventListener('click', function (e) {
+        e.stopPropagation();
+        toggleModelList();
+      });
+      var modelInput = document.getElementById('cfg-model');
+      if (modelInput) {
+        modelInput.addEventListener('input', function () {
+          if (modelIds.length) openModelList();
+          else closeModelList();
+        });
+        modelInput.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape') closeModelList();
+        });
+      }
+      var modelList = document.getElementById('cfg-model-list');
+      if (modelList) modelList.addEventListener('click', function (e) {
+        var item = e.target && e.target.closest ? e.target.closest('.model-item') : null;
+        var id = item && item.getAttribute('data-model');
+        if (id) pickModel(id);
+      });
+      document.addEventListener('click', function (e) {
+        if (!isModelListOpen()) return;
+        var t = e.target;
+        if (t && t.closest && (t.closest('#cfg-model-list') || t.closest('#cfg-model-toggle') || t.closest('#cfg-model'))) return;
+        closeModelList();
+      });
       window.addEventListener('beforeunload',function(){
         stopGeneration();
         if(saveTimer){ clearTimeout(saveTimer); saveTimer=null; saveConversations(); }
