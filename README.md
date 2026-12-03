@@ -181,6 +181,24 @@ Output: `ai-assistant-plugin.zip` in the project root.
 - Super Productivity v20.1.0+
 - An OpenAI-compatible API key (entered in the plugin, stored on the device only)
 
+## Acknowledgements
+
+Built with input from the Super Productivity community:
+
+- **[@FanaticExplorer](https://github.com/FanaticExplorer)** — [PR #2](https://github.com/ai-eifying/ai-assistant-plugin/pull/2)
+  routed LLM calls through the host instead of calling providers from the iframe, which is what
+  fixed requests failing on Android. The host bridge in v2.0.1 follows that proposal, including
+  the curated `allowedHosts` approach.
+- **[@BigWebstas](https://github.com/BigWebstas)** — [PR #3](https://github.com/ai-eifying/ai-assistant-plugin/pull/3)
+  proposed the provider abstraction (OpenAI / Claude / Gemini) with per-provider request adapters
+  and a model picker fed from each provider's `/models` endpoint; v2.1.0 ships that design.
+- **[@Noggin79s](https://github.com/Noggin79s)** — [Issue #4](https://github.com/ai-eifying/ai-assistant-plugin/issues/4)
+  reported the `manifest.json not found` installer error, which is why the installation steps now
+  point at the Releases archive.
+
+Both pull requests were closed as superseded because `master` had been rewritten before they could
+land, not because the ideas were wrong — the shipped code follows them.
+
 ## License
 
 MIT

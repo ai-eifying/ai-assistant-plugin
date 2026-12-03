@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — acknowledgements
+
+- **Credit where it is due.** Two community pull requests described where this plugin ended up
+  before it got there, even though neither could be merged:
+  - [#2 Route LLM calls through host HTTP](https://github.com/ai-eifying/ai-assistant-plugin/pull/2)
+    by [@FanaticExplorer](https://github.com/FanaticExplorer) — diagnosed the Android CORS failure
+    and proposed routing completions through the host with a curated `allowedHosts` list. That is
+    the transport shipped in v2.0.1 (host bridge + `PluginAPI.request` + host-only key storage).
+  - [#3 add Claude and Gemini providers, model picker](https://github.com/ai-eifying/ai-assistant-plugin/pull/3)
+    by [@BigWebstas](https://github.com/BigWebstas) — proposed the provider abstraction, per-provider
+    request adapters and a live model picker that v2.1.0 implements.
+  - Also thanks to [@Noggin79s](https://github.com/Noggin79s), whose install report in
+    [#4](https://github.com/ai-eifying/ai-assistant-plugin/issues/4) led to the Releases-only
+    installation instructions in the README.
+
 ## 2.1.3 — hosts for the whole provider list
 
 - **`allowedHosts` went from 7 to 30 entries**, so the popular OpenAI-compatible endpoints work
